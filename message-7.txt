@@ -1,0 +1,3427 @@
+-- Self-reload guard
+-- If the script is re-executed, shut down the previous instance cleanly first.
+if _G.__CarlScript then
+    _G.__CarlScript.shutdown()
+end
+_G.__CarlScript = {
+    shutdown = function()
+        -- Stubs overwritten below once the script initialises fully.
+    end
+}
+local Players = game:GetService("Players")
+local TextChatService = game:GetService("TextChatService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Teams = game:GetService("Teams")
+local HttpService = game:GetService("HttpService")
+
+
+-- Config defaults — no personal info here, everything loads from carl_config.json
+local TARGET_USER_ID   = 0
+local TARGET_USER_NAME = ""
+local OWNER_LIST       = {}
+local AI_BACKEND_URL   = ""
+local AI_BOT_TOKEN     = ""
+local BOT_IDENTITY     = "bot1"
+local BRIDGE_PORT      = 8765
+local AI_COOLDOWN_SECONDS = 10
+local AI_VOICE_ENABLED = true
+local burpsEnabled     = false
+local BURP_COOLDOWN_SECONDS = 30
+local lastBurpAt       = -math.huge
+local aiPersonality    = "normal"
+local LOCAL_VOICE_TOKEN = "carl_voice"
+-- derived from BRIDGE_PORT after loadConfig(); never hardcoded as literals
+local LOCAL_VOICE_URL        = ""
+local LOCAL_MUSIC_PLAY_URL   = ""
+local LOCAL_MUSIC_STOP_URL   = ""
+local LOCAL_MUSIC_VOLUME_URL = ""
+local function rebuildBridgeURLs()
+    LOCAL_VOICE_URL        = "http://127.0.0.1:" .. BRIDGE_PORT .. "/speak"
+    LOCAL_MUSIC_PLAY_URL   = "http://127.0.0.1:" .. BRIDGE_PORT .. "/music/play"
+    LOCAL_MUSIC_STOP_URL   = "http://127.0.0.1:" .. BRIDGE_PORT .. "/music/stop"
+    LOCAL_MUSIC_VOLUME_URL = "http://127.0.0.1:" .. BRIDGE_PORT .. "/music/volume"
+end
+rebuildBridgeURLs()
+local IDLE_WANDER_ENABLED = true
+local IDLE_WANDER_DELAY = 8
+local IDLE_WANDER_MIN_WAIT = 2.5
+local IDLE_WANDER_MAX_WAIT = 5
+local IDLE_WANDER_MIN_STEP = 3
+local IDLE_WANDER_MAX_STEP = 8
+local IDLE_JUMP_CHANCE = 0.35
+
+local CONFIG_PATH = "carl_config.json"
+local MUSIC_FOLDER = "music"
+
+-- declared here so loadConfig() can write into it before the main body runs
+local adminUserIds = {}
+
+-- Config persistence
+local function saveConfig()
+    local ownerListSave = {}
+    for _, entry in ipairs(OWNER_LIST) do
+        table.insert(ownerListSave, { name = entry.name, userId = entry.userId })
+    end
+    local ok, err = pcall(writefile, CONFIG_PATH, HttpService:JSONEncode({
+        ownerUserId  = TARGET_USER_ID,
+        ownerName    = TARGET_USER_NAME,
+        ownerList    = ownerListSave,
+        botIdentity  = BOT_IDENTITY,
+        aiBackendUrl = AI_BACKEND_URL,
+        aiBotToken   = AI_BOT_TOKEN,
+        bridgePort   = BRIDGE_PORT,
+        voiceToken   = LOCAL_VOICE_TOKEN,
+    }))
+    if not ok then warn("[CONFIG] Save failed:", err) end
+end
+
+local function loadConfig()
+    local ok, raw = pcall(readfile, CONFIG_PATH)
+    if not ok or not raw or raw == "" then return end
+    local dok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not dok or type(data) ~= "table" then return end
+    if tonumber(data.ownerUserId) then TARGET_USER_ID = tonumber(data.ownerUserId) end
+    if type(data.ownerName) == "string" and data.ownerName ~= "" then TARGET_USER_NAME = data.ownerName end
+    if type(data.ownerList) == "table" then
+        OWNER_LIST = {}
+        for _, entry in ipairs(data.ownerList) do
+            if type(entry.name) == "string" and tonumber(entry.userId) then
+                table.insert(OWNER_LIST, { name = entry.name, userId = tonumber(entry.userId) })
+            end
+        end
+    end
+    if type(data.botIdentity) == "string" and data.botIdentity ~= "" then BOT_IDENTITY = data.botIdentity end
+    if type(data.aiBackendUrl) == "string" and data.aiBackendUrl ~= "" then AI_BACKEND_URL = data.aiBackendUrl end
+    if type(data.aiBotToken) == "string" and data.aiBotToken ~= "" then AI_BOT_TOKEN = data.aiBotToken end
+    if tonumber(data.bridgePort) then
+        BRIDGE_PORT = tonumber(data.bridgePort)
+        rebuildBridgeURLs()
+    end
+    if type(data.voiceToken) == "string" and data.voiceToken ~= "" then LOCAL_VOICE_TOKEN = data.voiceToken end
+    -- Rebuild adminUserIds from saved owner list
+    if #OWNER_LIST > 0 then
+        for _, entry in ipairs(OWNER_LIST) do
+            adminUserIds[entry.userId] = true
+        end
+    else
+        adminUserIds[TARGET_USER_ID] = true
+    end
+    print("[CONFIG] Loaded from", CONFIG_PATH)
+end
+loadConfig()
+local BOT_NAMES = {
+    anti  = true,
+    carl  = true,
+    guard = true,
+    test  = true,
+    carls = true,  -- broadcast prefix: all bots respond regardless of identity
+}
+-- BOT_IDENTITY is registered into BOT_NAMES inside showStartupGUI after the user picks it.
+
+-- Music folder setup
+pcall(makefolder, MUSIC_FOLDER)
+
+-- Bridge source (embedded)
+local BRIDGE_SOURCE = [==[
+import json, os, queue, sys, threading, traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MUSIC_FOLDER = os.path.join(HERE, "music")
+OVERRIDE_FILE = os.path.join(HERE, "workspace_path.txt")
+AUDIO_EXTS = (".mp3", ".ogg", ".wav", ".flac")
+PORT = 8765
+DEFAULT_TOKEN = "carl_voice"
+
+
+def find_workspaces():
+    # an executor workspace is any folder holding the carl_config.json that carl writes.
+    # a path pasted into workspace_path.txt next to this file always wins.
+    import glob
+    found = []
+    try:
+        with open(OVERRIDE_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                p = line.strip().strip('"')
+                if p and os.path.isdir(p):
+                    found.append(os.path.abspath(p))
+    except Exception:
+        pass
+    home = os.path.expanduser("~")
+    roots = [os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA"), HERE, home]
+    for sub in ("Desktop", "Downloads", "Documents", os.path.join("OneDrive", "Desktop"),
+                os.path.join("OneDrive", "Documents")):
+        roots.append(os.path.join(home, sub))
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for depth in ("", "*", os.path.join("*", "*"), os.path.join("*", "*", "*")):
+            pattern = os.path.join(root, depth, "carl_config.json")
+            for cfg in glob.glob(pattern):
+                found.append(os.path.dirname(os.path.abspath(cfg)))
+    return list(dict.fromkeys(found))
+
+
+WORKSPACES = find_workspaces()
+
+# tokens carl may send: the default plus whatever is saved in each carl_config.json
+TOKENS = {DEFAULT_TOKEN}
+_port_set = False
+for ws in WORKSPACES:
+    try:
+        with open(os.path.join(ws, "carl_config.json"), "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if cfg.get("voiceToken"):
+            TOKENS.add(str(cfg["voiceToken"]))
+        if cfg.get("bridgePort") and not _port_set:
+            PORT = int(cfg["bridgePort"])
+            _port_set = True
+    except Exception:
+        pass
+
+
+def music_folders():
+    found = [os.path.join(ws, "music") for ws in WORKSPACES] + [MUSIC_FOLDER]
+    return [f for f in dict.fromkeys(found) if os.path.isdir(f)]
+
+
+# speech runs on one worker thread so windows speech never gets called from two threads at once
+speech_queue = queue.Queue()
+TTS_STATUS = "starting"
+
+
+def speech_worker():
+    global TTS_STATUS
+    speak = None
+    try:
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        voice = win32com.client.Dispatch("SAPI.SpVoice")
+        outputs = voice.GetAudioOutputs()
+        device = "default speakers"
+        for i in range(outputs.Count):
+            desc = outputs.Item(i).GetDescription()
+            if "CABLE INPUT" in desc.upper():
+                voice.AudioOutput = outputs.Item(i)
+                device = desc
+                break
+        voice.Rate = 1
+        speak = lambda text: voice.Speak(text)
+        TTS_STATUS = "ok, output: " + device
+    except Exception as e:
+        try:
+            import pyttsx3
+            engine = pyttsx3.init()
+            engine.setProperty("rate", 170)
+
+            def speak(text):
+                engine.say(text)
+                engine.runAndWait()
+            TTS_STATUS = "ok via pyttsx3 (default speakers, pywin32 missing: " + str(e) + ")"
+        except Exception as e2:
+            TTS_STATUS = "unavailable: " + str(e2)
+            print("error: speech not available:", e2)
+    print("tts:", TTS_STATUS)
+
+    while True:
+        text = speech_queue.get()
+        if not speak:
+            continue
+        try:
+            speak(text)
+        except Exception as e:
+            print("error: speech failed:", e)
+
+
+threading.Thread(target=speech_worker, daemon=True).start()
+
+MUSIC_OK = False
+MUSIC_ERROR = ""
+pygame = None
+MUSIC_DEVICE = "default speakers"
+try:
+    import pygame
+    # pygame plays on the windows default output unless told otherwise.
+    # send music into "CABLE Input" so it comes out of the CABLE Output mic that roblox vc uses.
+    pygame.mixer.init()
+    try:
+        from pygame._sdl2 import audio as sdl2_audio
+        names = list(sdl2_audio.get_audio_device_names(False))
+        cable = next((n for n in names if "CABLE INPUT" in n.upper()), None)
+        if cable:
+            pygame.mixer.quit()
+            pygame.mixer.init(devicename=cable)
+            MUSIC_DEVICE = cable
+        else:
+            print("music: no CABLE Input device found, outputs are:", names)
+    except Exception as e:
+        print("music: could not pick the CABLE device, using default speakers:", e)
+        if not pygame.mixer.get_init():
+            pygame.mixer.init()
+    print("music: output:", MUSIC_DEVICE)
+    MUSIC_OK = True
+except Exception as e:
+    MUSIC_ERROR = str(e)
+    print("music: not available:", e)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.reply(200, {"status": "ok", "tts": TTS_STATUS, "music": MUSIC_OK})
+
+    def do_POST(self):
+        try:
+            if self.headers.get("X-Carl-Token", "") not in TOKENS:
+                print("error: rejected request, wrong token (check voice token in carl settings)")
+                return self.reply(403, {"error": "forbidden"})
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+            path = urlparse(self.path).path
+
+            if path == "/speak":
+                text = str(body.get("text") or "").strip()
+                if text:
+                    print("speak:", text[:80])
+                    speech_queue.put(text)
+                return self.reply(200, {"status": "ok"})
+
+            if path == "/music/play":
+                query = str(body.get("query") or "").lower()
+                if not MUSIC_OK:
+                    return self.reply(503, {"error": "music not available: " + MUSIC_ERROR})
+                folders = music_folders()
+                for folder in folders:
+                    for name in sorted(os.listdir(folder)):
+                        if query in name.lower() and name.lower().endswith(AUDIO_EXTS):
+                            pygame.mixer.music.load(os.path.join(folder, name))
+                            pygame.mixer.music.play()
+                            print("music: playing", os.path.join(folder, name))
+                            return self.reply(200, {"track": name})
+                print("music: no match for", repr(query), "searched:", folders)
+                if not WORKSPACES:
+                    return self.reply(404, {"error": "workspace not found. paste your executor's workspace "
+                                        "folder path into workspace_path.txt next to carl_bridge.py, then restart the bridge"})
+                return self.reply(404, {"error": "no audio file matching '" + query + "' in: "
+                                    + (" | ".join(folders) if folders else "no music folder yet")})
+
+            if path == "/music/stop":
+                if MUSIC_OK:
+                    pygame.mixer.music.stop()
+                return self.reply(200, {"status": "ok"})
+
+            if path == "/music/volume":
+                if MUSIC_OK:
+                    pct = max(0.0, min(100.0, float(body.get("percent") or 50)))
+                    pygame.mixer.music.set_volume(pct / 100)
+                return self.reply(200, {"status": "ok"})
+
+            return self.reply(404, {"error": "unknown path"})
+        except Exception as e:
+            print("error: request failed:", e)
+            traceback.print_exc()
+            try:
+                self.reply(500, {"error": str(e)})
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    try:
+        print("carl bridge running on port", PORT)
+        print("workspace:", WORKSPACES or "not found (put the path in workspace_path.txt)")
+        print("music folders:", music_folders() or "none yet")
+        print("keep this window open while playing")
+        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    except Exception:
+        traceback.print_exc()
+        print()
+        print("error: the bridge stopped. if the port is in use, another bridge window is probably already open.")
+        input("press enter to close...")
+]==]
+
+local BRIDGE_BAT = "@echo off\ncd /d %~dp0\necho starting carl bridge...\npython carl_bridge.py\nif errorlevel 1 (\n    echo.\n    echo bridge crashed! see error above.\n)\npause\n"
+
+-- Startup config GUI
+local function showStartupGUI()
+    local Players_ = game:GetService("Players")
+    local lp = Players_.LocalPlayer
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "CarlStartupGUI"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.Parent = lp:WaitForChild("PlayerGui")
+
+    local backdrop = Instance.new("Frame")
+    backdrop.Size = UDim2.new(1, 0, 1, 0)
+    backdrop.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    backdrop.BackgroundTransparency = 0.55
+    backdrop.BorderSizePixel = 0
+    backdrop.Parent = sg
+
+    -- card
+    local CARD_W = 320
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(0, CARD_W, 0, 10) -- height set at end
+    card.Position = UDim2.new(0.5, -CARD_W/2, 0.5, -5)
+    card.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+    card.BorderSizePixel = 0
+    card.Parent = sg
+    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 6)
+
+    local accent = Instance.new("Frame")
+    accent.Size = UDim2.new(1, 0, 0, 3)
+    accent.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    accent.BorderSizePixel = 0
+    accent.Parent = card
+    Instance.new("UICorner", accent).CornerRadius = UDim.new(0, 6)
+    local accentFill = Instance.new("Frame")
+    accentFill.Size = UDim2.new(1, 0, 0, 2)
+    accentFill.Position = UDim2.new(0, 0, 0, 1)
+    accentFill.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    accentFill.BorderSizePixel = 0
+    accentFill.Parent = card
+
+    local PAD = 20
+    local curY = 18
+
+    -- helpers
+    local function lbl(parent, txt, x, y, w, h, size, color, font, xalign)
+        local l = Instance.new("TextLabel")
+        l.Position = UDim2.new(0, x, 0, y)
+        l.Size = UDim2.new(0, w, 0, h)
+        l.BackgroundTransparency = 1
+        l.Text = txt
+        l.TextSize = size or 11
+        l.TextColor3 = color or Color3.fromRGB(220, 220, 220)
+        l.Font = font or Enum.Font.Gotham
+        l.TextXAlignment = xalign or Enum.TextXAlignment.Left
+        l.TextTruncate = Enum.TextTruncate.AtEnd
+        l.Parent = parent
+        return l
+    end
+
+    local function mkinput(parent, x, y, w, h, placeholder, default)
+        local bg = Instance.new("Frame")
+        bg.Position = UDim2.new(0, x, 0, y)
+        bg.Size = UDim2.new(0, w, 0, h)
+        bg.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+        bg.BorderSizePixel = 1
+        bg.BorderColor3 = Color3.fromRGB(55, 55, 55)
+        bg.Parent = parent
+        Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 4)
+        local tb = Instance.new("TextBox")
+        tb.Size = UDim2.new(1, -12, 1, 0)
+        tb.Position = UDim2.new(0, 6, 0, 0)
+        tb.BackgroundTransparency = 1
+        tb.Text = default or ""
+        tb.PlaceholderText = placeholder or ""
+        tb.TextColor3 = Color3.fromRGB(230, 230, 230)
+        tb.PlaceholderColor3 = Color3.fromRGB(80, 80, 80)
+        tb.TextSize = 11
+        tb.Font = Enum.Font.Gotham
+        tb.TextXAlignment = Enum.TextXAlignment.Left
+        tb.ClearTextOnFocus = false
+        tb.Parent = bg
+        return tb, bg
+    end
+
+    -- title
+    lbl(card, "carl: setup", PAD, curY, 200, 18, 11, Color3.fromRGB(100,100,100), Enum.Font.GothamBold)
+    curY = curY + 32
+
+    -- owner section
+    lbl(card, "owner", PAD, curY, 100, 13, 10, Color3.fromRGB(90,90,90))
+    curY = curY + 15
+
+    -- Input row: textbox + add button
+    local INNER_W = CARD_W - PAD*2
+    local ownerBox, ownerBoxBg = mkinput(card, PAD, curY, INNER_W - 36, 26, "roblox username", "")
+    local addBtn = Instance.new("TextButton")
+    addBtn.Position = UDim2.new(0, PAD + INNER_W - 32, 0, curY)
+    addBtn.Size = UDim2.new(0, 28, 0, 26)
+    addBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
+    addBtn.BorderSizePixel = 1
+    addBtn.BorderColor3 = Color3.fromRGB(60, 60, 60)
+    addBtn.Text = "+"
+    addBtn.TextColor3 = Color3.fromRGB(180, 180, 180)
+    addBtn.TextSize = 14
+    addBtn.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", addBtn).CornerRadius = UDim.new(0, 4)
+    addBtn.Parent = card
+    curY = curY + 32
+
+    -- Collapsible owner list
+    local ownerListOpen = false
+    local ownerListBg = Instance.new("Frame")
+    ownerListBg.Position = UDim2.new(0, PAD, 0, curY)
+    ownerListBg.Size = UDim2.new(0, INNER_W, 0, 0)
+    ownerListBg.BackgroundColor3 = Color3.fromRGB(24, 24, 24)
+    ownerListBg.BorderSizePixel = 1
+    ownerListBg.BorderColor3 = Color3.fromRGB(45, 45, 45)
+    ownerListBg.ClipsDescendants = true
+    ownerListBg.Visible = false
+    Instance.new("UICorner", ownerListBg).CornerRadius = UDim.new(0, 4)
+    ownerListBg.Parent = card
+
+    local ownerListLayout = Instance.new("UIListLayout")
+    ownerListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    ownerListLayout.Padding = UDim.new(0, 0)
+    ownerListLayout.Parent = ownerListBg
+
+    -- Toggle row: "owners (n) ▸"
+    local ownerToggle = Instance.new("TextButton")
+    ownerToggle.Position = UDim2.new(0, PAD, 0, curY)
+    ownerToggle.Size = UDim2.new(0, INNER_W, 0, 20)
+    ownerToggle.BackgroundTransparency = 1
+    ownerToggle.Text = ""
+    ownerToggle.Parent = card
+
+    local ownerToggleLbl = lbl(ownerToggle, "owners (0) ▸", 0, 0, INNER_W, 20, 10, Color3.fromRGB(80,80,80))
+    curY = curY + 24
+
+    -- Owner list sits after the toggle row
+    ownerListBg.Position = UDim2.new(0, PAD, 0, curY - 2)
+
+    -- Build/refresh owner list rows
+    local function refreshOwnerList()
+        for _, ch in ipairs(ownerListBg:GetChildren()) do
+            if ch:IsA("Frame") or ch:IsA("TextButton") then ch:Destroy() end
+        end
+        for _, entry in ipairs(OWNER_LIST) do
+            local row = Instance.new("Frame")
+            row.Size = UDim2.new(1, 0, 0, 24)
+            row.BackgroundTransparency = 1
+            row.Parent = ownerListBg
+
+            lbl(row, entry.name, 8, 0, INNER_W - 40, 24, 10, Color3.fromRGB(180,180,180))
+
+            local removeBtn = Instance.new("TextButton")
+            removeBtn.Position = UDim2.new(1, -26, 0, 4)
+            removeBtn.Size = UDim2.new(0, 18, 0, 16)
+            removeBtn.BackgroundTransparency = 1
+            removeBtn.Text = "×"
+            removeBtn.TextColor3 = Color3.fromRGB(100, 100, 100)
+            removeBtn.TextSize = 13
+            removeBtn.Font = Enum.Font.GothamBold
+            removeBtn.Parent = row
+
+            removeBtn.MouseButton1Click:Connect(function()
+                for i, e in ipairs(OWNER_LIST) do
+                    if e.userId == entry.userId then
+                        table.remove(OWNER_LIST, i)
+                        adminUserIds[entry.userId] = nil
+                        break
+                    end
+                end
+                refreshOwnerList()
+                ownerToggleLbl.Text = "owners (" .. #OWNER_LIST .. ") " .. (ownerListOpen and "▾" or "▸")
+                local rowH = math.min(#OWNER_LIST, 4) * 24
+                ownerListBg.Size = UDim2.new(0, INNER_W, 0, ownerListOpen and rowH or 0)
+            end)
+        end
+        ownerToggleLbl.Text = "owners (" .. #OWNER_LIST .. ") " .. (ownerListOpen and "▾" or "▸")
+        local rowH = math.min(#OWNER_LIST, 4) * 24
+        ownerListBg.Size = UDim2.new(0, INNER_W, 0, ownerListOpen and rowH or 0)
+    end
+    refreshOwnerList()
+
+    ownerToggle.MouseButton1Click:Connect(function()
+        if #OWNER_LIST == 0 then return end
+        ownerListOpen = not ownerListOpen
+        local rowH = math.min(#OWNER_LIST, 4) * 24
+        ownerListBg.Visible = ownerListOpen
+        ownerListBg.Size = UDim2.new(0, INNER_W, 0, ownerListOpen and rowH or 0)
+        ownerToggleLbl.Text = "owners (" .. #OWNER_LIST .. ") " .. (ownerListOpen and "▾" or "▸")
+    end)
+
+    -- Status label for async lookup
+    local ownerStatus = lbl(card, "", PAD, curY, INNER_W, 14, 10, Color3.fromRGB(80,80,80))
+
+    addBtn.MouseButton1Click:Connect(function()
+        local name = ownerBox.Text:match("^%s*(.-)%s*$") or ""
+        if name == "" then return end
+        ownerStatus.Text = "looking up..."
+        task.spawn(function()
+            local ok2, uid = pcall(function()
+                return Players_:GetUserIdFromNameAsync(name)
+            end)
+            if ok2 and uid then
+                -- avoid duplicates
+                for _, e in ipairs(OWNER_LIST) do
+                    if e.userId == uid then
+                        ownerStatus.Text = name .. " already added"
+                        return
+                    end
+                end
+                table.insert(OWNER_LIST, { name = name, userId = uid })
+                adminUserIds[uid] = true
+                -- set first added as primary owner
+                if #OWNER_LIST == 1 then
+                    TARGET_USER_ID = uid
+                    TARGET_USER_NAME = name
+                end
+                ownerBox.Text = ""
+                ownerStatus.Text = "added " .. name
+                refreshOwnerList()
+            else
+                ownerStatus.Text = "user not found"
+            end
+        end)
+    end)
+    curY = curY + 18
+
+    -- bot account
+    lbl(card, "bot account", PAD, curY, 100, 13, 10, Color3.fromRGB(90,90,90))
+    curY = curY + 15
+
+    -- Routing note
+    lbl(card, "bot1 / bot2 ... → that bot only   |   carls → all bots",
+        PAD, curY, INNER_W, 13, 9, Color3.fromRGB(60,60,60))
+    curY = curY + 17
+
+    local botOptions = {"bot1","bot2","bot3","bot4","custom"}
+    local selectedBot = BOT_IDENTITY
+    local botBtns = {}
+    for i, opt in ipairs(botOptions) do
+        local btn = Instance.new("TextButton")
+        btn.Position = UDim2.new(0, PAD + (i-1)*58, 0, curY)
+        btn.Size = UDim2.new(0, 54, 0, 22)
+        btn.BackgroundColor3 = opt == selectedBot
+            and Color3.fromRGB(230, 230, 230)
+            or  Color3.fromRGB(32, 32, 32)
+        btn.BorderSizePixel = 1
+        btn.BorderColor3 = Color3.fromRGB(55, 55, 55)
+        btn.Text = opt
+        btn.TextColor3 = opt == selectedBot
+            and Color3.fromRGB(10, 10, 10)
+            or  Color3.fromRGB(150, 150, 150)
+        btn.TextSize = 10
+        btn.Font = Enum.Font.GothamBold
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 3)
+        btn.Parent = card
+        botBtns[opt] = btn
+    end
+    curY = curY + 30
+
+    lbl(card, "custom name", PAD, curY, 100, 13, 10, Color3.fromRGB(90,90,90))
+    curY = curY + 15
+    local customBox, customBg = mkinput(card, PAD, curY, INNER_W, 24, "e.g. mybot", "")
+    customBg.Visible = selectedBot == "custom"
+    curY = curY + 32
+
+    for opt, btn in pairs(botBtns) do
+        btn.MouseButton1Click:Connect(function()
+            selectedBot = opt
+            for o, b in pairs(botBtns) do
+                local active = o == opt
+                b.BackgroundColor3 = active and Color3.fromRGB(230,230,230) or Color3.fromRGB(32,32,32)
+                b.TextColor3      = active and Color3.fromRGB(10,10,10)   or Color3.fromRGB(150,150,150)
+            end
+            customBg.Visible = opt == "custom"
+        end)
+    end
+
+    -- bridge port
+    lbl(card, "bridge port", PAD, curY, 80, 13, 10, Color3.fromRGB(90,90,90))
+    curY = curY + 15
+    local portBox = mkinput(card, PAD, curY, 80, 24, "8765", tostring(BRIDGE_PORT))
+    curY = curY + 36
+
+    -- start button
+    local startBtn = Instance.new("TextButton")
+    startBtn.Position = UDim2.new(0, PAD, 0, curY)
+    startBtn.Size = UDim2.new(0, INNER_W, 0, 30)
+    startBtn.BackgroundColor3 = Color3.fromRGB(230, 230, 230)
+    startBtn.BorderSizePixel = 0
+    startBtn.Text = "start"
+    startBtn.TextColor3 = Color3.fromRGB(10, 10, 10)
+    startBtn.TextSize = 12
+    startBtn.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", startBtn).CornerRadius = UDim.new(0, 4)
+    startBtn.Parent = card
+    curY = curY + 42
+
+    -- Finalize card height
+    card.Size = UDim2.new(0, CARD_W, 0, curY)
+    card.Position = UDim2.new(0.5, -CARD_W/2, 0.5, -curY/2)
+
+    -- wait for confirm
+    local confirmed = false
+    startBtn.MouseButton1Click:Connect(function() confirmed = true end)
+    while not confirmed do task.wait(0.05) end
+
+    -- Apply bot selection
+    if selectedBot == "custom" then
+        local cname = customBox.Text:match("^%s*(.-)%s*$") or ""
+        BOT_IDENTITY = cname ~= "" and cname or BOT_IDENTITY
+    else
+        BOT_IDENTITY = selectedBot
+    end
+
+    -- Apply port
+    local portNum = tonumber(portBox.Text)
+    if portNum and portNum > 0 and portNum < 65536 then
+        BRIDGE_PORT = portNum
+        rebuildBridgeURLs()
+    end
+
+    -- Register bot name + "carls" as valid prefixes
+    BOT_NAMES[string.lower(BOT_IDENTITY)] = true
+    BOT_NAMES["carls"] = true  -- broadcast prefix: all bots respond
+
+    -- If owner list is empty (user clicked start without adding anyone), keep default
+    if #OWNER_LIST == 0 then
+        adminUserIds[TARGET_USER_ID] = true
+    end
+
+    saveConfig()
+    sg:Destroy()
+    print("[CONFIG] Setup — owner:", TARGET_USER_NAME, TARGET_USER_ID,
+          "| bot:", BOT_IDENTITY, "| port:", BRIDGE_PORT,
+          "| owners:", #OWNER_LIST)
+end
+
+showStartupGUI()
+
+-- In-game management GUI
+local function buildInGameGUI()
+    local lp = game:GetService("Players").LocalPlayer
+    local PlayerGui = lp:WaitForChild("PlayerGui")
+
+    local old = PlayerGui:FindFirstChild("CarlManagerGUI")
+    if old then old:Destroy() end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "CarlManagerGUI"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = PlayerGui
+
+    -- small tab trigger (top-left)
+    local tab = Instance.new("TextButton")
+    tab.Size = UDim2.new(0, 46, 0, 20)
+    tab.Position = UDim2.new(0, 8, 0, 8)
+    tab.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+    tab.Text = "carl"
+    tab.TextColor3 = Color3.fromRGB(180, 180, 180)
+    tab.TextSize = 10
+    tab.Font = Enum.Font.GothamBold
+    tab.BorderSizePixel = 1
+    tab.BorderColor3 = Color3.fromRGB(50, 50, 50)
+    Instance.new("UICorner", tab).CornerRadius = UDim.new(0, 3)
+    tab.Parent = sg
+
+    -- main panel
+    local panel = Instance.new("Frame")
+    panel.Size = UDim2.new(0, 300, 0, 440)
+    panel.Position = UDim2.new(0, 8, 0, 32)
+    panel.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
+    panel.BorderSizePixel = 1
+    panel.BorderColor3 = Color3.fromRGB(40, 40, 40)
+    panel.Visible = false
+    Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 5)
+    panel.Parent = sg
+
+    -- header bar
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 32)
+    header.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    header.BorderSizePixel = 0
+    header.Parent = panel
+    Instance.new("UICorner", header).CornerRadius = UDim.new(0, 5)
+    -- fill bottom of header corners
+    local hFill = Instance.new("Frame")
+    hFill.Size = UDim2.new(1, 0, 0, 10)
+    hFill.Position = UDim2.new(0, 0, 0, 22)
+    hFill.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    hFill.BorderSizePixel = 0
+    hFill.Parent = panel
+
+    -- tab buttons in header
+    local TAB_NAMES = {"cmds", "settings", "bridge"}
+    local tabBtns = {}
+    local pages = {}
+    local activeTab = nil
+
+    for i, name in ipairs(TAB_NAMES) do
+        local tb = Instance.new("TextButton")
+        tb.Size = UDim2.new(0, 72, 0, 32)
+        tb.Position = UDim2.new(0, (i-1)*72, 0, 0)
+        tb.BackgroundTransparency = 1
+        tb.Text = name
+        tb.TextColor3 = Color3.fromRGB(80, 80, 80)
+        tb.TextSize = 11
+        tb.Font = Enum.Font.GothamBold
+        tb.BorderSizePixel = 0
+        tb.Parent = header
+        tabBtns[name] = tb
+
+        local page = Instance.new("Frame")
+        page.Size = UDim2.new(1, 0, 1, -32)
+        page.Position = UDim2.new(0, 0, 0, 32)
+        page.BackgroundTransparency = 1
+        page.Visible = false
+        page.Parent = panel
+        pages[name] = page
+    end
+
+    -- active tab underline indicator
+    local indicator = Instance.new("Frame")
+    indicator.Size = UDim2.new(0, 72, 0, 2)
+    indicator.Position = UDim2.new(0, 0, 0, 30)
+    indicator.BackgroundColor3 = Color3.fromRGB(220, 220, 220)
+    indicator.BorderSizePixel = 0
+    indicator.Parent = header
+
+    local function switchTab(name)
+        activeTab = name
+        for n, t in pairs(tabBtns) do
+            t.TextColor3 = n == name
+                and Color3.fromRGB(220, 220, 220)
+                or  Color3.fromRGB(70, 70, 70)
+        end
+        for n, p in pairs(pages) do p.Visible = n == name end
+        local idx = 0
+        for i, n in ipairs(TAB_NAMES) do if n == name then idx = i-1 end end
+        indicator.Position = UDim2.new(0, idx*72, 0, 30)
+    end
+
+    for name, btn in pairs(tabBtns) do
+        btn.MouseButton1Click:Connect(function() switchTab(name) end)
+    end
+
+    -- cmds page
+    local cmdPage = pages["cmds"]
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, -1, 1, -4)
+    scroll.Position = UDim2.new(0, 0, 0, 2)
+    scroll.BackgroundTransparency = 1
+    scroll.ScrollBarThickness = 3
+    scroll.ScrollBarImageColor3 = Color3.fromRGB(50, 50, 50)
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.BorderSizePixel = 0
+    scroll.Parent = cmdPage
+
+    local layout = Instance.new("UIListLayout")
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Padding = UDim.new(0, 0)
+    layout.Parent = scroll
+
+    local CMD_HELP = {
+        {"ask <msg>",              "ask Carl AI"},
+        {"hi",                     "Carl says hi"},
+        {"coinflip",               "coin flip"},
+        {"come",                   "Carl walks to you"},
+        {"follow: <player>",         "follow: player"},
+        {"loopfollow <player>",    "follow: forever"},
+        {"unfollow",               "stop following"},
+        {"dance .. dance9",        "play emote"},
+        {"wave / point / cheer",   "emotes"},
+        {"undance",                "stop emote"},
+        {"sleep: / wake",            "sleep: toggle"},
+        {"execute: <player>",        "loop punch target"},
+        {"unexecute",              "stop execute"},
+        {"jukebox: <player>",        "ride on player"},
+        {"unjukebox",              "stop jukebox"},
+        {"desync on/off",          "raknet desync"},
+        {"play <name or ID>",      "play music"},
+        {"stop",                   "stop music"},
+        {"volume <0-100>",         "music: volume"},
+        {"voiceon / voiceoff",       "AI voice"},
+        {"burpon / burpoff",       "VC burps"},
+        {"burp short/long",        "trigger burp"},
+        {"mode <toxic/normal>",    "AI personality"},
+        {"admin / unadmin",        "manage admins"},
+        {"kx: <player>",             "greet exploiter"},
+        {"load",                   "load KX script"},
+        {"leave",                  "kick Carl"},
+        {"<kx cmd> <args>",        "any KX command"},
+    }
+
+    for li, pair in ipairs(CMD_HELP) do
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 26)
+        row.BackgroundColor3 = li % 2 == 0
+            and Color3.fromRGB(18, 18, 18)
+            or  Color3.fromRGB(14, 14, 14)
+        row.BorderSizePixel = 0
+        row.LayoutOrder = li
+        row.Parent = scroll
+
+        local c = Instance.new("TextLabel")
+        c.Size = UDim2.new(0.5, -4, 1, 0)
+        c.Position = UDim2.new(0, 10, 0, 0)
+        c.BackgroundTransparency = 1
+        c.Text = pair[1]
+        c.TextColor3 = Color3.fromRGB(200, 200, 200)
+        c.TextSize = 10
+        c.Font = Enum.Font.Code
+        c.TextXAlignment = Enum.TextXAlignment.Left
+        c.TextTruncate = Enum.TextTruncate.AtEnd
+        c.Parent = row
+
+        local d = Instance.new("TextLabel")
+        d.Size = UDim2.new(0.5, -4, 1, 0)
+        d.Position = UDim2.new(0.5, 0, 0, 0)
+        d.BackgroundTransparency = 1
+        d.Text = pair[2]
+        d.TextColor3 = Color3.fromRGB(80, 80, 80)
+        d.TextSize = 10
+        d.Font = Enum.Font.Gotham
+        d.TextXAlignment = Enum.TextXAlignment.Left
+        d.TextTruncate = Enum.TextTruncate.AtEnd
+        d.Parent = row
+    end
+
+    -- settings page
+    local setPage = pages["settings"]
+
+    local settingsScroll = Instance.new("ScrollingFrame")
+    settingsScroll.Size = UDim2.new(1, -1, 1, -4)
+    settingsScroll.Position = UDim2.new(0, 0, 0, 2)
+    settingsScroll.BackgroundTransparency = 1
+    settingsScroll.ScrollBarThickness = 3
+    settingsScroll.ScrollBarImageColor3 = Color3.fromRGB(50, 50, 50)
+    settingsScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    settingsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    settingsScroll.BorderSizePixel = 0
+    settingsScroll.Parent = setPage
+
+    local sLayout = Instance.new("UIListLayout")
+    sLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    sLayout.Padding = UDim.new(0, 1)
+    sLayout.Parent = settingsScroll
+
+    local function makeSettingRow(key, currentVal, onChange)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 36)
+        row.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
+        row.BorderSizePixel = 0
+        row.Parent = settingsScroll
+
+        local klbl = Instance.new("TextLabel")
+        klbl.Size = UDim2.new(0.42, -4, 1, 0)
+        klbl.Position = UDim2.new(0, 10, 0, 0)
+        klbl.BackgroundTransparency = 1
+        klbl.Text = key
+        klbl.TextColor3 = Color3.fromRGB(100, 100, 100)
+        klbl.TextSize = 10
+        klbl.Font = Enum.Font.GothamBold
+        klbl.TextXAlignment = Enum.TextXAlignment.Left
+        klbl.Parent = row
+
+        local bg = Instance.new("Frame")
+        bg.Size = UDim2.new(0.55, 0, 0, 24)
+        bg.Position = UDim2.new(0.42, 0, 0.5, -12)
+        bg.BackgroundColor3 = Color3.fromRGB(24, 24, 24)
+        bg.BorderSizePixel = 1
+        bg.BorderColor3 = Color3.fromRGB(40, 40, 40)
+        Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 3)
+        bg.Parent = row
+
+        local tb = Instance.new("TextBox")
+        tb.Size = UDim2.new(1, -10, 1, 0)
+        tb.Position = UDim2.new(0, 5, 0, 0)
+        tb.BackgroundTransparency = 1
+        tb.Text = tostring(currentVal)
+        tb.TextColor3 = Color3.fromRGB(210, 210, 210)
+        tb.TextSize = 10
+        tb.Font = Enum.Font.Code
+        tb.TextXAlignment = Enum.TextXAlignment.Left
+        tb.ClearTextOnFocus = false
+        tb.Parent = bg
+        tb.FocusLost:Connect(function() onChange(tb.Text) end)
+        return tb
+    end
+
+    makeSettingRow("bot identity", BOT_IDENTITY, function(v)
+        v = v:match("^%s*(.-)%s*$") or ""
+        if v ~= "" then BOT_IDENTITY = v; BOT_NAMES[v:lower()] = true; saveConfig() end
+    end)
+    makeSettingRow("bridge port", BRIDGE_PORT, function(v)
+        local n = tonumber(v)
+        if n and n > 0 and n < 65536 then
+            BRIDGE_PORT = n
+            rebuildBridgeURLs()
+            saveConfig()
+        end
+    end)
+    makeSettingRow("voice: token", LOCAL_VOICE_TOKEN, function(v)
+        v = v:match("^%s*(.-)%s*$") or ""
+        if v ~= "" then LOCAL_VOICE_TOKEN = v; saveConfig() end
+    end)
+    makeSettingRow("ai: backend", AI_BACKEND_URL, function(v)
+        v = v:match("^%s*(.-)%s*$") or ""
+        if v ~= "" then AI_BACKEND_URL = v; saveConfig() end
+    end)
+    makeSettingRow("ai: token", AI_BOT_TOKEN, function(v)
+        v = v:match("^%s*(.-)%s*$") or ""
+        if v ~= "" then AI_BOT_TOKEN = v; saveConfig() end
+    end)
+
+    -- music folder info row
+    local mrow = Instance.new("Frame")
+    mrow.Size = UDim2.new(1, 0, 0, 30)
+    mrow.BackgroundColor3 = Color3.fromRGB(14, 14, 14)
+    mrow.BorderSizePixel = 0
+    mrow.Parent = settingsScroll
+    local mlbl = Instance.new("TextLabel")
+    mlbl.Size = UDim2.new(1, -10, 1, 0)
+    mlbl.Position = UDim2.new(0, 10, 0, 0)
+    mlbl.BackgroundTransparency = 1
+    mlbl.Text = "music: /   drop mp3 or ogg files here"
+    mlbl.TextColor3 = Color3.fromRGB(55, 55, 55)
+    mlbl.TextSize = 10
+    mlbl.Font = Enum.Font.Code
+    mlbl.TextXAlignment = Enum.TextXAlignment.Left
+    mlbl.Parent = mrow
+
+    -- bridge page
+    local bridgePage = pages["bridge"]
+
+    local binfo = Instance.new("TextLabel")
+    binfo.Size = UDim2.new(1, -20, 0, 60)
+    binfo.Position = UDim2.new(0, 10, 0, 16)
+    binfo.BackgroundTransparency = 1
+    binfo.Text = "writes carl_bridge.py and\nstart_bridge.bat to workspace.\nrun the bat to start voice/music."
+    binfo.TextColor3 = Color3.fromRGB(70, 70, 70)
+    binfo.TextSize = 11
+    binfo.Font = Enum.Font.Gotham
+    binfo.TextXAlignment = Enum.TextXAlignment.Left
+    binfo.TextWrapped = true
+    binfo.LineHeight = 1.5
+    binfo.Parent = bridgePage
+
+    local exportBtn = Instance.new("TextButton")
+    exportBtn.Size = UDim2.new(1, -20, 0, 30)
+    exportBtn.Position = UDim2.new(0, 10, 0, 86)
+    exportBtn.BackgroundColor3 = Color3.fromRGB(24, 24, 24)
+    exportBtn.Text = "export bridge files"
+    exportBtn.TextColor3 = Color3.fromRGB(180, 180, 180)
+    exportBtn.TextSize = 11
+    exportBtn.Font = Enum.Font.GothamBold
+    exportBtn.BorderSizePixel = 1
+    exportBtn.BorderColor3 = Color3.fromRGB(50, 50, 50)
+    Instance.new("UICorner", exportBtn).CornerRadius = UDim.new(0, 4)
+    exportBtn.Parent = bridgePage
+
+    local exportStatus = Instance.new("TextLabel")
+    exportStatus.Size = UDim2.new(1, -20, 0, 20)
+    exportStatus.Position = UDim2.new(0, 10, 0, 122)
+    exportStatus.BackgroundTransparency = 1
+    exportStatus.Text = ""
+    exportStatus.TextColor3 = Color3.fromRGB(80, 80, 80)
+    exportStatus.TextSize = 10
+    exportStatus.Font = Enum.Font.Code
+    exportStatus.TextXAlignment = Enum.TextXAlignment.Left
+    exportStatus.Parent = bridgePage
+
+    exportBtn.MouseButton1Click:Connect(function()
+        local ok1, e1 = pcall(writefile, "carl_bridge.py", BRIDGE_SOURCE)
+        local ok2, e2 = pcall(writefile, "start_bridge.bat", BRIDGE_BAT)
+        if ok1 and ok2 then
+            exportStatus.Text = "exported. run start_bridge.bat"
+            exportStatus.TextColor3 = Color3.fromRGB(100, 180, 100)
+        else
+            exportStatus.Text = "error: " .. tostring(e1 or e2)
+            exportStatus.TextColor3 = Color3.fromRGB(200, 80, 80)
+        end
+    end)
+
+    -- wire toggle
+    switchTab("cmds")
+    tab.MouseButton1Click:Connect(function()
+        panel.Visible = not panel.Visible
+    end)
+end
+
+task.spawn(buildInGameGUI)
+
+-- Ordered wall corners for the building, using X/Z coordinates.
+local BUILDING_POLYGON = {
+    { x = 651, z = 2225 },
+    { x = 724, z = 2225 },
+    { x = 724, z = 2208 },
+    { x = 812, z = 2208 },
+    { x = 812, z = 2219 },
+    { x = 863, z = 2219 },
+    { x = 863, z = 2202 },
+    { x = 973, z = 2202 },
+    { x = 973, z = 2280 },
+    { x = 1005, z = 2280 },
+    { x = 1005, z = 2387 },
+    { x = 974, z = 2387 },
+    { x = 974, z = 2510 },
+    { x = 873, z = 2510 },
+    { x = 873, z = 2605 },
+    { x = 689, z = 2605 },
+    { x = 689, z = 2402 },
+    { x = 651, z = 2402 },
+}
+
+local activeFollowConnection = nil
+local activeFollowObjects = {}
+local loopFollowTarget = nil
+local activeExecuteThread = nil
+local executeRunning = false
+local executeGeneration = 0   -- incremented on every execute/unexecute; threads bail if stale
+local executeOverlapRef = nil
+local executeRefConnection = nil
+local executeSimConnection = nil
+local activeJukeboxThread = nil
+local jukeboxRunning = false
+
+-- Desync (NoHit + Far + MaxDist) used during execute
+local MAX_AXIS = 3.4e38
+local exeDesyncEnabled = false  -- toggled by "desync on/off" command; off by default
+local exeDesyncActive = false
+local exeDesyncHookActive = false
+local exeDesyncBusy = false
+local exeHookBusy = false
+local exeHookErrorCount = 0
+local exeFrozenPayload = nil
+local exePacketsSpoofed = 0
+local ID_TIMESTAMP = 0x1B
+local exeRecording = false   -- true while letting real packets through so server learns MAX_AXIS
+local exeRecordSeen = 0      -- how many 0x1B packets have been seen in recording phase
+local EXE_WAIT_PACKETS = 2   -- real packets the server must see at MAX_AXIS before corruption starts
+local EXE_HOLD_TIMEOUT = 3   -- seconds before giving up if no 0x1B packets arrive
+
+local BLOCK_PROPS_EXE = { CFrame = true, Position = true, AssemblyLinearVelocity = true, Velocity = true }
+local exeGuardHook = _G.__VoidSpinHook  -- share with desync script if loaded
+if not exeGuardHook and hookmetamethod then
+    exeGuardHook = { active = false, root = nil, writing = false, blocked = 0 }
+    local _oldNI
+    _oldNI = hookmetamethod(game, "__newindex", newcclosure(function(self, key, value)
+        local h = exeGuardHook
+        if h.active and not h.writing and self == h.root and BLOCK_PROPS_EXE[key] then
+            h.blocked += 1
+            return
+        end
+        return _oldNI(self, key, value)
+    end))
+    _G.__VoidSpinHook = exeGuardHook
+end
+
+local function exePinRoot(root, cf)
+    if exeGuardHook then exeGuardHook.writing = true end
+    root.CFrame = cf
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    if exeGuardHook then exeGuardHook.writing = false end
+end
+
+-- Allow our own PivotTo/velocity writes to pass through the guard hook.
+local function exeOverlapWrite(fn)
+    if exeGuardHook then exeGuardHook.writing = true end
+    pcall(fn)
+    if exeGuardHook then exeGuardHook.writing = false end
+end
+
+local function exeCloneBuffer(source)
+    local len = buffer.len(source)
+    local copy = buffer.create(len)
+    buffer.copy(copy, 0, source, 0, len)
+    return copy, len
+end
+
+local exeSendHook  -- forward
+
+local function exeRemoveHook()
+    if not exeDesyncHookActive then return end
+    pcall(function() raknet.remove_send_hook(exeSendHook) end)
+    exeDesyncHookActive = false
+end
+
+local function exeRegisterHook()
+    if exeDesyncHookActive then return true end
+    local ok, err = pcall(function() raknet.add_send_hook(exeSendHook) end)
+    if ok then exeDesyncHookActive = true end
+    return ok, err
+end
+
+exeSendHook = function(packet)
+    if exeHookBusy then return end
+    if not exeDesyncActive and not exeRecording then return end
+    exeHookBusy = true
+    pcall(function()
+        if packet.PacketId ~= ID_TIMESTAMP then return end
+        local payload, length = exeCloneBuffer(packet.AsBuffer)
+        if length < 13 then return end
+
+        if exeRecording then
+            -- Let the packet through UNTOUCHED — the server learns the MAX_AXIS position.
+            exeRecordSeen += 1
+            if exeRecordSeen >= EXE_WAIT_PACKETS then
+                exeRecording = false
+                exeDesyncActive = true  -- flip: corruption starts with the NEXT packet
+            end
+            return  -- this packet passes through unchanged
+        end
+
+        -- NoHit: corrupt all three position floats so the server never gets a real position
+        buffer.writeu32(payload, 1, 0xFFFFFFFF)
+        buffer.writeu32(payload, 5, 0xFFFFFFFF)
+        buffer.writeu32(payload, 9, 0xFFFFFFFF)
+        packet:SetData(payload)
+        exePacketsSpoofed += 1
+    end)
+    exeHookBusy = false
+end
+
+-- Pin Carl at MAX_AXIS, let EXE_WAIT_PACKETS real 0x1B packets reach the server
+-- (so the server locks the ghost there), then corrupt every subsequent packet (NoHit).
+-- Uses PhysicsRepRootRef so Carl is NEVER visually teleported — only the outgoing
+-- physics replication packets report MAX_AXIS. Carl stays in place client-side.
+local function exeActivateDesync()
+    if exeDesyncActive or exeDesyncBusy then return end
+    if type(raknet) ~= "table"
+        or type(raknet.add_send_hook) ~= "function"
+        or type(raknet.remove_send_hook) ~= "function" then
+        warn("execute: RakNet unavailable – desync skipped.")
+        return
+    end
+    exeDesyncBusy = true
+    exeHookErrorCount = 0
+    exeHookBusy = false
+    exeFrozenPayload = nil
+    exePacketsSpoofed = 0
+    exeRecording = false
+    exeRecordSeen = 0
+
+    local character = Players.LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then exeDesyncBusy = false; return end
+
+    -- Create a hidden anchor at MAX_AXIS. We point PhysicsRepRootRef at this so
+    -- outgoing 0x1B packets report (MAX_AXIS, MAX_AXIS, MAX_AXIS) — Carl never
+    -- visually moves, only the server-side ghost position is spoofed.
+    local maxAnchor = Instance.new("Part")
+    maxAnchor.Name = "__exeAnchor"
+    maxAnchor.Anchored = true
+    maxAnchor.CanCollide = false
+    maxAnchor.CanTouch = false
+    maxAnchor.CanQuery = false
+    maxAnchor.Transparency = 1
+    maxAnchor.Size = Vector3.one
+    maxAnchor.CFrame = CFrame.new(MAX_AXIS, MAX_AXIS, MAX_AXIS)
+    maxAnchor.Parent = workspace
+
+    -- Get the InstanceHandle for PhysicsRepRootRef using the attribute trick.
+    local maxHandle = nil
+    pcall(function()
+        root:SetAttribute("__exeRef", maxAnchor)
+        maxHandle = root:GetAttribute("__exeRef")
+        root:SetAttribute("__exeRef", nil)
+    end)
+
+    -- Helper: set PhysicsRepRootRef to point at maxAnchor each heartbeat.
+    local function pinViaRepRef()
+        if maxHandle then
+            pcall(sethiddenproperty, root, "PhysicsRepRootRef", maxHandle)
+        end
+    end
+
+    -- Helper: clear PhysicsRepRootRef (set back to root itself so normal replication resumes).
+    local function clearRepRef()
+        pcall(function()
+            root:SetAttribute("__exeRef", root)
+            local selfHandle = root:GetAttribute("__exeRef")
+            root:SetAttribute("__exeRef", nil)
+            sethiddenproperty(root, "PhysicsRepRootRef", selfHandle)
+        end)
+    end
+
+    -- Arm the guard hook so game scripts can't reset our root while active.
+    if exeGuardHook then
+        exeGuardHook.blocked = 0
+        exeGuardHook.root = root
+        exeGuardHook.active = true
+    end
+
+    local ok, err = pcall(function()
+        -- Point the physics replicator at MAX_AXIS (no visual teleport).
+        -- Then register the hook in recording mode — first EXE_WAIT_PACKETS real
+        -- 0x1B packets go out untouched so the server learns MAX_AXIS. After that
+        -- the hook flips exeDesyncActive and corrupts all subsequent packets.
+        pinViaRepRef()
+        exeRecording = true
+        exeRecordSeen = 0
+
+        local registered = exeRegisterHook()
+        if not registered then
+            warn("execute: Failed to register desync hook.")
+            exeRecording = false
+            clearRepRef()
+            return
+        end
+
+        -- Hold PhysicsRepRootRef at MAX_AXIS each heartbeat until packets confirmed or timeout.
+        local t0 = os.clock()
+        while (exeRecording or not exeDesyncActive) and root.Parent
+              and os.clock() - t0 < EXE_HOLD_TIMEOUT do
+            pinViaRepRef()
+            RunService.Heartbeat:Wait()
+        end
+
+        if not exeDesyncActive then
+            warn("execute: No 0x1B packets seen in " .. EXE_HOLD_TIMEOUT
+                .. "s — desync skipped. This game may not send timestamp packets.")
+            exeRecording = false
+            exeRemoveHook()
+            clearRepRef()
+        end
+    end)
+
+    -- PhysicsRepRootRef will be overwritten by the punch loop's own sethiddenproperty
+    -- (which points at the target), so we don't need to explicitly clear it here.
+    -- Just destroy the temp anchor — the ref it held is now stale and benign.
+    pcall(function() maxAnchor:Destroy() end)
+    exeDesyncBusy = false
+
+    if not ok then warn("execute: Desync activation failed: " .. tostring(err)) end
+    if exeDesyncActive then
+        print(string.format("execute: Desync ON — NoHit + Far + MaxDist active (%d packets let through)", exeRecordSeen))
+    end
+end
+
+local function exeDeactivateDesync()
+    exeDesyncActive = false
+    exeRecording = false
+    exeRecordSeen = 0
+    exeHookBusy = false
+    exeFrozenPayload = nil
+    exeRemoveHook()
+    -- Fully disarm the guard hook so normal physics resume
+    if exeGuardHook then
+        exeGuardHook.active = false
+        exeGuardHook.root = nil
+    end
+    print("execute: Desync OFF")
+end
+local KX = getgenv().KX
+local activeDanceTrack = nil
+local aiCooldowns = {}
+local lastAIRequestAt = 0
+local lastCarlInteractionAt = os.clock()
+local idleRandom = Random.new()
+local isSleeping = false
+local activeSleepObjects = {}
+
+-- Human-feel constants
+-- Min/max seconds Carl "types" before sending an AI reply (simulates thinking/typing).
+local HUMAN_REPLY_DELAY_MIN  = 0.6
+local HUMAN_REPLY_DELAY_MAX  = 2.8
+
+-- How often Carl can do an idle "look-around" pause (seconds between pauses).
+local IDLE_PAUSE_COOLDOWN    = 25
+local lastIdlePauseAt        = 0
+
+-- Offset radius Carl keeps from a follow target so he doesn't snap exactly on them.
+local FOLLOW_PERSONAL_SPACE  = 2.8   -- studs
+
+-- Pool of casual hi/greeting responses so Carl isn't a parrot.
+local GREET_PHRASES = {
+    "hi {name}!! what's up",
+    "hey {name}! you good?",
+    "yo {name} 👋",
+    "oh hey {name}!",
+    "what's good {name}",
+    "hey!! {name} you're here lol",
+    "heyy {name} :)",
+}
+
+-- Pool of farewell messages so leave isn't always identical.
+local LEAVE_PHRASES = {
+    "alright i gotta bounce, later everyone!",
+    "bye guys!! it was fun fr",
+    "ok i'm heading out, see ya 👋",
+    "later everyone!! good vibes only",
+    "i gotta go, cya!!",
+}
+
+local function pickRandom(t)
+    return t[math.random(1, #t)]
+end
+
+local function humanDelay()
+    -- Simulate Carl reading the message and typing a reply.
+    task.wait(idleRandom:NextNumber(HUMAN_REPLY_DELAY_MIN, HUMAN_REPLY_DELAY_MAX))
+end
+
+local EMOTE_ANIMATIONS = {
+    R6 = {
+        dance = { id = 182435998, looped = true },
+        dance2 = { id = 182436842, looped = true },
+        dance3 = { id = 182436935, looped = true },
+        dance4 = { id = 182491037, looped = true },
+        dance5 = { id = 182491065, looped = true },
+        dance6 = { id = 182491248, looped = true },
+        dance7 = { id = 182491277, looped = true },
+        dance8 = { id = 182491368, looped = true },
+        dance9 = { id = 182491423, looped = true },
+        wave = { id = 128777973, looped = false },
+        point = { id = 128853357, looped = false },
+        cheer = { id = 129423030, looped = false },
+        laugh = { id = 129423131, looped = false },
+    },
+    R15 = {
+        dance = { id = 507771019, looped = true },
+        dance2 = { id = 507776043, looped = true },
+        dance3 = { id = 507777268, looped = true },
+        dance4 = { id = 507771955, looped = true },
+        dance5 = { id = 507772104, looped = true },
+        dance6 = { id = 507776720, looped = true },
+        dance7 = { id = 507776879, looped = true },
+        dance8 = { id = 507777451, looped = true },
+        dance9 = { id = 507777623, looped = true },
+        wave = { id = 507770239, looped = false },
+        point = { id = 507770453, looped = false },
+        cheer = { id = 507770677, looped = false },
+        laugh = { id = 507770818, looped = false },
+    },
+}
+
+-- Forward declaration: CharacterAdded is connected before startFollow is defined.
+local startFollow
+local performAIAction
+local stopSleep
+
+local function findPlayer(name)
+    if not name or name == "" then
+        return nil
+    end
+
+    name = string.lower(name)
+
+    -- Exact username match.
+    for _, player in ipairs(Players:GetPlayers()) do
+        if string.lower(player.Name) == name then
+            return player
+        end
+    end
+
+    -- Exact display-name match.
+    for _, player in ipairs(Players:GetPlayers()) do
+        if string.lower(player.DisplayName) == name then
+            return player
+        end
+    end
+
+    -- Partial username match.
+    for _, player in ipairs(Players:GetPlayers()) do
+        if string.sub(string.lower(player.Name), 1, #name) == name then
+            return player
+        end
+    end
+
+    -- Partial display-name match.
+    for _, player in ipairs(Players:GetPlayers()) do
+        if string.sub(string.lower(player.DisplayName), 1, #name) == name then
+            return player
+        end
+    end
+
+    return nil
+end
+
+local function isPointOnWall(x, z, cornerA, cornerB)
+    local wallX = cornerB.x - cornerA.x
+    local wallZ = cornerB.z - cornerA.z
+    local pointX = x - cornerA.x
+    local pointZ = z - cornerA.z
+    local cross = pointX * wallZ - pointZ * wallX
+
+    if math.abs(cross) > 0.01 then
+        return false
+    end
+
+    local dot = pointX * wallX + pointZ * wallZ
+    local wallLengthSquared = wallX * wallX + wallZ * wallZ
+    return dot >= 0 and dot <= wallLengthSquared
+end
+
+local function isInsideBuilding(position)
+    local x = position.X
+    local z = position.Z
+    local inside = false
+    local previousIndex = #BUILDING_POLYGON
+
+    for currentIndex, currentCorner in ipairs(BUILDING_POLYGON) do
+        local previousCorner = BUILDING_POLYGON[previousIndex]
+
+        -- Standing directly on a wall counts as being inside.
+        if isPointOnWall(x, z, previousCorner, currentCorner) then
+            return true
+        end
+
+        local crossesZ = (currentCorner.z > z) ~= (previousCorner.z > z)
+        if crossesZ then
+            local crossingX = currentCorner.x
+                + (z - currentCorner.z)
+                * (previousCorner.x - currentCorner.x)
+                / (previousCorner.z - currentCorner.z)
+
+            if x < crossingX then
+                inside = not inside
+            end
+        end
+
+        previousIndex = currentIndex
+    end
+
+    return inside
+end
+
+local function stopFollow(clearLoopTarget)
+    if clearLoopTarget then
+        loopFollowTarget = nil
+    end
+
+    if activeFollowConnection then
+        activeFollowConnection:Disconnect()
+        activeFollowConnection = nil
+    end
+
+    for _, object in ipairs(activeFollowObjects) do
+        if object and object.Parent then
+            object:Destroy()
+        end
+    end
+
+    activeFollowObjects = {}
+
+    local character = Players.LocalPlayer.Character
+    if character then
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            humanoid.PlatformStand = false
+        end
+    end
+
+    print("follow: Stopped")
+end
+
+local function changeTeam(team)
+    local remotes = ReplicatedStorage:WaitForChild("Remotes")
+    local event = remotes:WaitForChild("RequestTeamChange")
+
+    print("team: Switching to Neutral...")
+    event:InvokeServer(Teams:WaitForChild("Neutral"), 1)
+    task.wait(1)
+
+    print("team: Switching to " .. team.Name .. "...")
+    event:InvokeServer(team, 1)
+    print("team: Done")
+end
+
+local function inmates()
+    changeTeam(Teams:WaitForChild("Inmates"))
+end
+
+local function guards()
+    changeTeam(Teams:WaitForChild("Guards"))
+end
+
+startFollow = function(target, loopMode)
+    if stopSleep and isSleeping then
+        stopSleep()
+    end
+
+    -- Disconnect the current follow without clearing a newly requested loop target.
+    stopFollow(false)
+
+    local targetPlayer = findPlayer(target)
+    if not targetPlayer then
+        print("follow: Player not found:", target)
+        loopFollowTarget = nil
+        return
+    end
+
+    if targetPlayer == Players.LocalPlayer then
+        print("follow: Can't follow yourself")
+        loopFollowTarget = nil
+        return
+    end
+
+    local character = Players.LocalPlayer.Character
+    local targetCharacter = targetPlayer.Character
+    if not character or not targetCharacter then
+        print("follow: Character missing")
+        return
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local targetRoot = targetCharacter:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not root or not targetRoot then
+        print("follow: Humanoid/RootPart missing")
+        return
+    end
+
+    loopFollowTarget = loopMode and targetPlayer.Name or nil
+    humanoid.PlatformStand = true
+
+    local attachment = Instance.new("Attachment")
+    attachment.Name = "FollowAttachment"
+    attachment.Parent = root
+
+    local alignPosition = Instance.new("AlignPosition")
+    alignPosition.Name = "FollowPosition"
+    alignPosition.Attachment0 = attachment
+    alignPosition.Mode = Enum.PositionAlignmentMode.OneAttachment
+    alignPosition.MaxForce = math.huge
+    alignPosition.MaxVelocity = 100
+    alignPosition.Responsiveness = 100
+    alignPosition.Parent = root
+
+    local alignOrientation = Instance.new("AlignOrientation")
+    alignOrientation.Name = "FollowOrientation"
+    alignOrientation.Attachment0 = attachment
+    alignOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+    alignOrientation.MaxTorque = math.huge
+    alignOrientation.Responsiveness = 8
+    alignOrientation.Parent = root
+
+    activeFollowObjects = { attachment, alignPosition, alignOrientation }
+
+    print("follow: Following:", targetPlayer.Name)
+    print("follow: Loop mode:", loopMode)
+
+    local previousRegion = nil
+
+    activeFollowConnection = RunService.Heartbeat:Connect(function()
+        if not root.Parent then
+            -- Preserve loop state so CharacterAdded can resume it.
+            stopFollow(false)
+            return
+        end
+
+        local currentCharacter = targetPlayer.Character
+        if not currentCharacter then
+            if not loopMode then
+                stopFollow(true)
+            end
+            return
+        end
+
+        local currentTargetRoot = currentCharacter:FindFirstChild("HumanoidRootPart")
+        if not currentTargetRoot then
+            return
+        end
+
+        local destination = currentTargetRoot.Position
+        local botPosition = root.Position
+        local insideBuilding = isInsideBuilding(botPosition)
+        local followSpeed = insideBuilding and 10000 or 10000
+
+        alignPosition.MaxVelocity = followSpeed
+        alignPosition.Responsiveness = followSpeed
+
+        local currentRegion = insideBuilding and "INSIDE" or "OUTSIDE"
+        if currentRegion ~= previousRegion then
+            previousRegion = currentRegion
+            warn(string.format(
+                "follow: Region: %s | Speed: %d | Bot X: %.1f Z: %.1f",
+                currentRegion,
+                followSpeed,
+                botPosition.X,
+                botPosition.Z
+            ))
+        end
+
+        -- Stay slightly behind the player (personal space offset) rather than snapping onto them —
+        -- this looks much more natural and less robot-like.
+        local toBot = (root.Position - destination)
+        local flatDir = Vector3.new(toBot.X, 0, toBot.Z)
+        local offsetDir = flatDir.Magnitude > 0.01 and flatDir.Unit or Vector3.new(0, 0, 1)
+        alignPosition.Position = destination + offsetDir * FOLLOW_PERSONAL_SPACE
+
+        if (currentTargetRoot.Position - root.Position).Magnitude > 0.1 then
+            alignOrientation.CFrame = CFrame.lookAt(root.Position, currentTargetRoot.Position)
+        end
+
+        if not loopMode then
+            local distance = (root.Position - destination).Magnitude
+            if distance < (FOLLOW_PERSONAL_SPACE + 0.5) then
+                print("follow: Reached:", targetPlayer.Name)
+                stopFollow(true)
+            end
+        end
+    end)
+end
+
+local localPlayer
+repeat localPlayer = Players.LocalPlayer; task.wait() until localPlayer
+
+localPlayer.CharacterAdded:Connect(function(character)
+    isSleeping = false
+    activeSleepObjects = {}
+
+    -- Resume loopfollow after respawn.
+    if loopFollowTarget then
+        local target = loopFollowTarget
+        print("follow: Respawn detected")
+        character:WaitForChild("HumanoidRootPart")
+        character:WaitForChild("Humanoid")
+        task.wait(1)
+        if loopFollowTarget == target then
+            print("follow: Resuming loopfollow:", target)
+            startFollow(target, true)
+        end
+    end
+
+    -- Re-run desync after respawn if execute is still running and desync was active.
+    -- New character = new HumanoidRootPart, old PhysicsRepRootRef is gone.
+    if executeRunning and exeDesyncEnabled then
+        character:WaitForChild("HumanoidRootPart")
+        character:WaitForChild("Humanoid")
+        task.wait(1.5)  -- let the character fully load before desyncing again
+        if executeRunning then
+            print("execute: Respawn detected — re-activating desync...")
+            exeDesyncActive = false     -- force a fresh activation (old ghost is gone)
+            exeDesyncBusy = false
+            exeRemoveHook()             -- remove stale hook if any
+            exeActivateDesync()
+            print("execute: Desync re-activated after respawn.")
+        end
+    end
+end)
+
+local function requireKX()
+    KX = getgenv().KX
+    if not KX then
+        error("KX is not loaded. Run the load command first.")
+    end
+    return KX
+end
+
+local function sendChatMessage(text)
+    local textChannels = TextChatService:FindFirstChild("TextChannels")
+    local channel = textChannels and textChannels:FindFirstChild("RBXGeneral")
+
+    if channel then
+        channel:SendAsync(text)
+        return
+    end
+
+    local defaultChatEvents = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+    local sayMessageRequest = defaultChatEvents and defaultChatEvents:FindFirstChild("SayMessageRequest")
+
+    if sayMessageRequest then
+        sayMessageRequest:FireServer(text, "All")
+        return
+    end
+
+    warn("[CHAT] No supported chat channel was found:", text)
+end
+
+local function getPlayerSnapshot(player)
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local accessories = {}
+
+    if character then
+        for _, child in ipairs(character:GetChildren()) do
+            if child:IsA("Accessory") then
+                table.insert(accessories, child.Name)
+            end
+        end
+    end
+
+    local position = nil
+    if root then
+        position = {
+            x = math.round(root.Position.X),
+            y = math.round(root.Position.Y),
+            z = math.round(root.Position.Z),
+        }
+    end
+
+    return {
+        userId = player.UserId,
+        username = player.Name,
+        displayName = player.DisplayName,
+        accountAgeDays = player.AccountAge,
+        team = player.Team and player.Team.Name or "Neutral",
+        alive = humanoid ~= nil and humanoid.Health > 0,
+        health = humanoid and math.round(humanoid.Health) or 0,
+        position = position,
+        accessories = accessories,
+    }
+end
+
+local function sampleMovement(players)
+    local tracks = {}
+    local sampleCount = 5
+
+    for sample = 1, sampleCount do
+        local now = os.clock()
+        for _, player in ipairs(players) do
+            if player == Players.LocalPlayer then
+                continue
+            end
+
+            local character = player.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if not humanoid or not root or humanoid.Health <= 0 then
+                tracks[player] = nil
+                continue
+            end
+
+            local track = tracks[player]
+            if not track or track.root ~= root then
+                local rayParams = RaycastParams.new()
+                rayParams.FilterType = Enum.RaycastFilterType.Exclude
+                rayParams.FilterDescendantsInstances = { character }
+                rayParams.RespectCanCollide = true
+                track = { root = root, rayParams = rayParams, airSamples = 0 }
+                tracks[player] = track
+            end
+
+            local position = root.Position
+            local state = humanoid:GetState()
+            track.seated = humanoid.Sit or humanoid.SeatPart ~= nil
+                or state == Enum.HumanoidStateType.Seated
+            track.walkSpeed = humanoid.WalkSpeed
+
+            local delta = track.lastPosition and (position - track.lastPosition)
+            local elapsed = track.lastAt and (now - track.lastAt)
+            local verticalSpeed = delta and elapsed > 0 and delta.Y / elapsed
+
+            local fastSpeed
+            if delta and elapsed > 0 and not track.seated and track.wasSeated == false and not root.Anchored then
+                local speed = Vector3.new(delta.X, 0, delta.Z).Magnitude / elapsed
+                if speed > 50 and speed < math.huge then
+                    fastSpeed = speed
+                end
+            end
+            -- Require two consecutive fast intervals so one position jump is not enough.
+            if fastSpeed and track.previousFastSpeed then
+                track.observedSpeed = math.min(fastSpeed, track.previousFastSpeed)
+            end
+            track.previousFastSpeed = fastSpeed
+            if track.seated then
+                track.observedSpeed = nil
+            end
+            if not track.seated
+                and not root.Anchored
+                and state ~= Enum.HumanoidStateType.Climbing
+                and state ~= Enum.HumanoidStateType.Swimming
+                and humanoid.FloorMaterial == Enum.Material.Air
+                and (not verticalSpeed or (verticalSpeed >= -3 and verticalSpeed <= 60))
+                and not workspace:Raycast(position, Vector3.new(0, -8, 0), track.rayParams) then
+                track.airSamples += 1
+            else
+                track.airSamples = 0
+            end
+            track.lastPosition = position
+            track.lastAt = now
+            track.wasSeated = track.seated
+        end
+
+        if sample < sampleCount then
+            task.wait(0.5)
+        end
+    end
+
+    return tracks
+end
+
+local function getWorldSnapshot(movementCheck)
+    local snapshots = {}
+    local players = Players:GetPlayers()
+    -- Keep requests small in unusually large servers.
+    local selectedPlayers = table.move(players, 1, math.min(#players, 30), 1, {})
+    local movement = movementCheck and sampleMovement(selectedPlayers)
+
+    for _, player in ipairs(selectedPlayers) do
+        local snapshot = getPlayerSnapshot(player)
+        local track = movement and movement[player]
+        if track then
+            snapshot.movement = {
+                seated = track.seated,
+                walkSpeed = track.walkSpeed,
+                observedSpeed = track.observedSpeed,
+                flightSuspected = track.airSamples >= 5,
+            }
+        end
+        table.insert(snapshots, snapshot)
+    end
+
+    return snapshots
+end
+
+local function getHttpRequest()
+    local environment = getgenv()
+    local httpRequest = environment.request or environment.http_request
+    if not httpRequest and environment.syn then
+        httpRequest = environment.syn.request
+    end
+    if not httpRequest and environment.http then
+        httpRequest = environment.http.request
+    end
+    return httpRequest
+end
+
+local function canBurp()
+    return burpsEnabled and AI_VOICE_ENABLED and os.clock() - lastBurpAt >= BURP_COOLDOWN_SECONDS
+end
+
+local function queueVoice(text, personality, burp)
+    if not AI_VOICE_ENABLED then
+        return
+    end
+
+    local httpRequest = getHttpRequest()
+    if not httpRequest then
+        warn("voice: Volt's HTTP request function was not found.")
+        return
+    end
+
+    local previousBurpAt = lastBurpAt
+    local queuedBurpAt
+    if (burp == "short" or burp == "long") and canBurp() then
+        queuedBurpAt = os.clock()
+        lastBurpAt = queuedBurpAt
+    else
+        burp = nil
+        if text == "" then
+            return
+        end
+    end
+
+    local worked, response = pcall(httpRequest, {
+        Url = LOCAL_VOICE_URL,
+        Method = "POST",
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["X-Carl-Token"] = LOCAL_VOICE_TOKEN,
+        },
+        Body = HttpService:JSONEncode({
+            text = string.sub(text, 1, 200),
+            personality = personality or aiPersonality,
+            burp = burp,
+        }),
+    })
+
+    local statusCode = worked and type(response) == "table" and tonumber(
+        response.StatusCode or response.Status or response.status_code or 0
+    )
+    if statusCode and statusCode >= 200 and statusCode < 300 then
+        if queuedBurpAt then
+            print("voice: Queued " .. burp .. " burp")
+        end
+        return true
+    end
+
+    if queuedBurpAt and lastBurpAt == queuedBurpAt then
+        lastBurpAt = previousBurpAt
+    end
+    if statusCode then
+        warn("voice: Bridge error:", statusCode, response.Body or response.body or "")
+    else
+        warn("voice: Local bridge request failed:", response)
+    end
+    return false
+end
+
+local function controlLocalMusic(action, value)
+    local httpRequest = getHttpRequest()
+    if not httpRequest then
+        warn("music: Volt's HTTP request function was not found.")
+        return
+    end
+
+    local urls = {
+        play = LOCAL_MUSIC_PLAY_URL,
+        stop = LOCAL_MUSIC_STOP_URL,
+        volume = LOCAL_MUSIC_VOLUME_URL,
+    }
+    local url = urls[action]
+    if not url then
+        warn("music: Unknown action:", action)
+        return
+    end
+
+    local body = {}
+    if action == "play" then
+        body.query = value or ""
+    elseif action == "volume" then
+        body.percent = value
+    end
+
+    local worked, response = pcall(httpRequest, {
+        Url = url,
+        Method = "POST",
+        Headers = {
+            ["Content-Type"] = "application/json",
+            ["X-Carl-Token"] = LOCAL_VOICE_TOKEN,
+        },
+        Body = HttpService:JSONEncode(body),
+    })
+
+    if not worked then
+        warn("music: Bridge not reachable — is start_bridge.bat running?")
+        return
+    end
+
+    local responseBody = response.Body or response.body or ""
+    local statusCode = tonumber(
+        response.StatusCode or response.Status or response.status_code or 0
+    )
+    if statusCode == 0 then
+        -- executor returned a response object but couldn't connect (port closed)
+        warn("music: Bridge not reachable (connection refused) — is start_bridge.bat running?")
+        return
+    end
+    if statusCode < 200 or statusCode >= 300 then
+        warn("music: Bridge error:", statusCode, responseBody)
+        return
+    end
+
+    if action == "stop" then
+        sendChatMessage("Music stopped.")
+        return
+    end
+
+    if action == "volume" then
+        sendChatMessage("Music volume set to " .. tostring(value) .. "%.")
+        return
+    end
+
+    local decodedWorked, data = pcall(HttpService.JSONDecode, HttpService, responseBody)
+    local track = decodedWorked and type(data) == "table" and data.track or value
+    sendChatMessage("Now playing: " .. tostring(track))
+end
+
+local function askAI(question, senderPlayer)
+    if AI_BACKEND_URL == "" or AI_BOT_TOKEN == "" then
+        warn("ai: Backend URL or token not set — configure in the settings tab.")
+        return
+    end
+
+    local httpRequest = getHttpRequest()
+
+    if not httpRequest then
+        error("Volt's HTTP request function was not found.")
+    end
+
+    local now = os.clock()
+    local previousRequestAt = aiCooldowns[senderPlayer.UserId] or 0
+    if now - previousRequestAt < AI_COOLDOWN_SECONDS then
+        return
+    end
+
+    -- A short global delay prevents several players from creating requests together.
+    if now - lastAIRequestAt < 2 then
+        return
+    end
+
+    aiCooldowns[senderPlayer.UserId] = now
+    lastAIRequestAt = now
+
+    local replyPersonality = aiPersonality
+    local burpAllowed = canBurp()
+    local movementCheck = replyPersonality == "aggressive"
+        and string.lower(question) == "movement check"
+    local requestBody = HttpService:JSONEncode({
+        senderUserId = senderPlayer.UserId,
+        message = string.sub(question, 1, 300),
+        personality = replyPersonality,
+        burpEnabled = burpAllowed,
+        movementCheck = movementCheck,
+        players = getWorldSnapshot(movementCheck),
+    })
+
+    local requestWorked, response = pcall(httpRequest, {
+        Url = AI_BACKEND_URL,
+        Method = "POST",
+        Headers = {
+            ["Authorization"] = "Bearer " .. AI_BOT_TOKEN,
+            ["Content-Type"] = "application/json",
+        },
+        Body = requestBody,
+    })
+
+    if not requestWorked then
+        warn("ai: HTTP request failed:", response)
+        sendChatMessage("Sorry, I cannot reach my AI backend right now.")
+        return
+    end
+
+    local responseBody = response.Body or response.body or ""
+    local statusCode = tonumber(
+        response.StatusCode or response.Status or response.status_code or 0
+    )
+    if statusCode < 200 or statusCode >= 300 then
+        warn("ai: Backend error:", statusCode, responseBody)
+        sendChatMessage("Sorry, my AI backend returned an error.")
+        return
+    end
+
+    local decodedWorked, data = pcall(HttpService.JSONDecode, HttpService, responseBody)
+    if not decodedWorked or type(data) ~= "table" or type(data.reply) ~= "string" then
+        warn("ai: Invalid backend response:", responseBody)
+        sendChatMessage("Sorry, I received an invalid AI response.")
+        return
+    end
+
+    local targetUserId = tonumber(data.targetUserId) or senderPlayer.UserId
+    local targetPlayer = Players:GetPlayerByUserId(targetUserId) or senderPlayer
+    local reply = data.reply:gsub("%*[^%*]-%*", ""):gsub("%s+", " ")
+    reply = string.sub(reply:match("^%s*(.-)%s*$") or "", 1, 160)
+    if reply == "" then
+        local fallbacks = {
+            "lol idk what to say to that",
+            "hm... fair enough i guess",
+            "that's one way to look at it lol",
+            "interesting... 👀",
+            "ok sure lmao",
+        }
+        reply = pickRandom(fallbacks)
+    end
+
+    -- Simulate Carl reading and typing before replying — feels less instant/robotic.
+    humanDelay()
+
+    sendChatMessage("[AI Carl] @" .. targetPlayer.DisplayName .. ", " .. reply)
+
+    -- The name tag stays in text chat but is not read aloud.
+    task.spawn(queueVoice, reply, replyPersonality, burpAllowed and data.burp or nil)
+
+    if performAIAction then
+        performAIAction(data.action, targetPlayer)
+    end
+end
+
+local function playEmote(emoteName)
+    local character = Players.LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        error("The local character's Humanoid was not found.")
+    end
+
+    local rigName = humanoid.RigType == Enum.HumanoidRigType.R15 and "R15" or "R6"
+    local emote = EMOTE_ANIMATIONS[rigName][emoteName]
+    if not emote then
+        error("Unknown emote: " .. tostring(emoteName))
+    end
+
+    if activeDanceTrack and activeDanceTrack.IsPlaying then
+        activeDanceTrack:Stop(0.2)
+        activeDanceTrack = nil
+    end
+
+    local animator = humanoid:FindFirstChildOfClass("Animator")
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = humanoid
+    end
+
+    local animation = Instance.new("Animation")
+    animation.AnimationId = "rbxassetid://" .. emote.id
+
+    activeDanceTrack = animator:LoadAnimation(animation)
+    animation:Destroy()
+    activeDanceTrack.Looped = emote.looped
+    activeDanceTrack:Play(0.2)
+end
+
+local function stopDance()
+    if activeDanceTrack then
+        activeDanceTrack:Stop(0.2)
+        activeDanceTrack = nil
+    end
+end
+
+local function startSleep()
+    if isSleeping then
+        return
+    end
+
+    stopFollow(true)
+    stopDance()
+
+    local character = Players.LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not root then
+        error("Carl's character is not ready to sleep.")
+    end
+
+    isSleeping = true
+    humanoid.Sit = false
+    humanoid.AutoRotate = false
+    humanoid.PlatformStand = true
+
+    local attachment = Instance.new("Attachment")
+    attachment.Name = "SleepAttachment"
+    attachment.Parent = root
+
+    local orientation = Instance.new("AlignOrientation")
+    orientation.Name = "SleepOrientation"
+    orientation.Attachment0 = attachment
+    orientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+    orientation.MaxTorque = math.huge
+    orientation.Responsiveness = 30
+    orientation.CFrame = CFrame.lookAt(
+        root.Position,
+        root.Position + root.CFrame.LookVector
+    ) * CFrame.Angles(0, 0, math.rad(90))
+    orientation.Parent = root
+
+    activeSleepObjects = { attachment, orientation }
+    print("sleep: Carl is sleeping")
+end
+
+stopSleep = function()
+    if not isSleeping then
+        return
+    end
+
+    isSleeping = false
+    for _, object in ipairs(activeSleepObjects) do
+        if object and object.Parent then
+            object:Destroy()
+        end
+    end
+    activeSleepObjects = {}
+
+    local character = Players.LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if humanoid then
+        humanoid.PlatformStand = false
+        humanoid.AutoRotate = true
+        humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+    end
+    if root then
+        local _, yaw = root.CFrame:ToOrientation()
+        root.CFrame = CFrame.new(root.Position + Vector3.new(0, 2, 0))
+            * CFrame.Angles(0, yaw, 0)
+    end
+
+    print("sleep: Carl woke up")
+end
+
+performAIAction = function(action, targetPlayer)
+    if action == "come" then
+        startFollow(targetPlayer.Name, false)
+    elseif action == "wave" then
+        playEmote("wave")
+    elseif action == "dance" then
+        playEmote("dance")
+    elseif action == "stop" then
+        stopSleep()
+        stopDance()
+        stopFollow(true)
+    elseif action ~= nil and action ~= "none" then
+        warn("ai: Rejected unknown action:", action)
+    end
+end
+
+local function setBurpsEnabled(enabled, senderPlayer)
+    if not senderPlayer or senderPlayer.UserId ~= TARGET_USER_ID then
+        return
+    end
+
+    burpsEnabled = enabled
+    sendChatMessage("Carl's VC burps are " .. (burpsEnabled and "on." or "off."))
+end
+
+local function requestBurp(length)
+    if length ~= "short" and length ~= "long" then
+        sendChatMessage("Use carl burp short or carl burp long.")
+    elseif not burpsEnabled then
+        sendChatMessage("VC burps are off. The owner can use carl burpon.")
+    elseif not AI_VOICE_ENABLED then
+        sendChatMessage("Voice is off. The owner can use carl voiceon.")
+    elseif not canBurp() then
+        sendChatMessage("Burp cooldown is active. Wait up to 30 seconds.")
+    else
+        task.spawn(function()
+            local queued = queueVoice("", aiPersonality, length)
+            if queued == true then
+                sendChatMessage("vc: " .. length .. " burp queued.")
+            elseif queued == false then
+                sendChatMessage("vc: local bridge rejected the burp, check the console")
+            end
+        end)
+    end
+end
+
+local Commands = {
+    burp = function(target)
+        requestBurp(string.lower(target or ""))
+    end,
+
+    burpstatus = function()
+        local seconds = math.max(0, math.ceil(BURP_COOLDOWN_SECONDS - (os.clock() - lastBurpAt)))
+        sendChatMessage(string.format(
+            "vc: Burps %s | Voice %s | Cooldown %ds",
+            burpsEnabled and "on" or "off",
+            AI_VOICE_ENABLED and "on" or "off",
+            seconds
+        ))
+    end,
+
+    burpon = function(_target, _botName, senderPlayer)
+        setBurpsEnabled(true, senderPlayer)
+    end,
+
+    burpoff = function(_target, _botName, senderPlayer)
+        setBurpsEnabled(false, senderPlayer)
+    end,
+
+    cmds = function()
+        local helpMessages = {
+            "Commands: cmds, ask <message>, hi, coinflip, greet <player>, come, unfollow, kx <player>",
+            "AI voice (owner): voiceon, voiceoff, voicestatus",
+            "AI burps (owner): carl burpon, carl burpoff (bot name optional)",
+            "VC effects: carl burp short, carl burp long, carl burpstatus",
+            "AI personality (owner): mode toxic, mode aggressive, mode normal, mode",
+            "Aggressive mode: ask movement check",
+            "Local music: play <filename>, stop, volume <0-100>",
+            "Actions: sleep, wake",
+            "Dances: dance, dance2, dance3, dance4, dance5, dance6, dance7, dance8, dance9",
+            "Emotes: wave, point, cheer, laugh, undance",
+            "Commands: loopfollow <player>, unloopfollow, kill <player>, loopkill <player>, unloopkill",
+            "Commands: kick <player>, unkick <player>, combo1, combo2, punchaura, toolaura, guards, inmates",
+            "Commands: rejoin, leave, load, admin <player>, unadmin <player>, test",
+            "Execute: execute <player> (loop punch while sticking to them), unexecute (stop)",
+            "Desync: desync on/off (enable RakNet ghost desync for execute, off by default)",
+        }
+
+        task.spawn(function()
+            -- Small initial delay so it feels like Carl looked the list up.
+            task.wait(idleRandom:NextNumber(0.4, 1.0))
+            for _, helpMessage in ipairs(helpMessages) do
+                sendChatMessage(helpMessage)
+                task.wait(idleRandom:NextNumber(0.9, 1.4))  -- slight variance between lines
+            end
+        end)
+    end,
+
+        
+
+    coinflip = function()
+        -- Brief pause for drama before revealing the result.
+        task.wait(idleRandom:NextNumber(0.5, 1.4))
+        local result = idleRandom:NextInteger(0, 1) == 0 and "heads" or "tails"
+        local intros = { "and it's... ", "ooh it landed on ", "flipping... ", "" }
+        sendChatMessage(pickRandom(intros) .. result .. "!")
+    end,
+
+    ask = function(question, _botName, senderPlayer)
+        if not senderPlayer or not question or question == "" then
+            return
+        end
+
+        local request = string.lower(question):gsub("[%s%.!%?]+$", "")
+        local burp = request:match("^do%s+a%s+(%a+)%s+burp$") or request:match("^(%a+)%s+burp$")
+        if burp == "short" or burp == "long" then
+            requestBurp(burp)
+            return
+        end
+
+        task.spawn(function()
+            -- Tiny acknowledgment pause before Carl starts "thinking" so there's
+            -- no dead silence — the delay in askAI handles the rest.
+            task.wait(idleRandom:NextNumber(0.1, 0.4))
+            local success, err = pcall(askAI, question, senderPlayer)
+            if not success then
+                warn("ai: ERROR:", err)
+            end
+        end)
+    end,
+
+    mode = function(target, _botName, senderPlayer)
+        if not senderPlayer or senderPlayer.UserId ~= TARGET_USER_ID then
+            return
+        end
+
+        local requestedMode = string.lower(target or "")
+        if requestedMode == "toxic" or requestedMode == "aggressive" or requestedMode == "normal" then
+            aiPersonality = requestedMode
+        elseif requestedMode ~= "" then
+            task.wait(idleRandom:NextNumber(0.2, 0.6))
+            sendChatMessage("Use carl mode toxic, carl mode aggressive, or carl mode normal.")
+            return
+        end
+
+        task.wait(idleRandom:NextNumber(0.2, 0.6))
+        sendChatMessage("Carl's AI personality is " .. aiPersonality .. ".")
+    end,
+
+    kx = function(target)
+        local targetPlayer = findPlayer(target)
+        if not targetPlayer or targetPlayer == Players.LocalPlayer then
+            warn("kx greeting: choose another player in this server")
+            return
+        end
+
+        if not AI_VOICE_ENABLED then
+            warn("kx greeting: enable voice before using this command")
+            return
+        end
+
+        local character = Players.LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if not humanoid or not root or humanoid.Health <= 0 then
+            return
+        end
+
+        if isSleeping then
+            stopSleep()
+        end
+        stopFollow(true)
+
+        local interactionAt = lastCarlInteractionAt
+        local deadline = os.clock() + 7
+        task.spawn(function()
+            while lastCarlInteractionAt == interactionAt
+                and Players.LocalPlayer.Character == character
+                and root.Parent
+                and humanoid.Health > 0 do
+                local targetCharacter = targetPlayer.Character
+                local targetRoot = targetCharacter and targetCharacter:FindFirstChild("HumanoidRootPart")
+                if targetPlayer.Parent ~= Players or not targetRoot or os.clock() >= deadline then
+                    humanoid:MoveTo(root.Position)
+                    warn("kx greeting: couldn't get close enough to the player")
+                    return
+                end
+
+                if (targetRoot.Position - root.Position).Magnitude <= 5 then
+                    humanoid:MoveTo(root.Position)
+                    queueVoice("hell no you aint exploiting buddy")
+                    return
+                end
+
+                humanoid:MoveTo(targetRoot.Position)
+                task.wait(0.25)
+            end
+        end)
+    end,
+
+    voiceon = function(_target, _botName, senderPlayer)
+        if not senderPlayer or senderPlayer.UserId ~= TARGET_USER_ID then
+            warn("Only the owner can enable AI voice.")
+            return
+        end
+
+        AI_VOICE_ENABLED = true
+        task.wait(idleRandom:NextNumber(0.2, 0.6))
+        sendChatMessage("Carl's AI voice is now on.")
+        print("Enabled")
+    end,
+
+    voiceoff = function(_target, _botName, senderPlayer)
+        if not senderPlayer or senderPlayer.UserId ~= TARGET_USER_ID then
+            warn("Only the owner can disable AI voice.")
+            return
+        end
+
+        AI_VOICE_ENABLED = false
+        task.wait(idleRandom:NextNumber(0.2, 0.6))
+        sendChatMessage("Carl's AI voice is now off. Text replies will continue.")
+        print("Disabled")
+    end,
+
+    voicestatus = function(_target, _botName, senderPlayer)
+        if not senderPlayer or senderPlayer.UserId ~= TARGET_USER_ID then
+            return
+        end
+
+        local status = AI_VOICE_ENABLED and "on" or "off"
+        sendChatMessage("Carl's AI voice is currently " .. status .. ".")
+    end,
+
+    play = function(query)
+        if not query or query == "" then
+            sendChatMessage("Tell me a local song name, like: carl play sometimes")
+            return
+        end
+
+        task.spawn(controlLocalMusic, "play", query)
+    end,
+
+    stop = function()
+        task.spawn(controlLocalMusic, "stop")
+    end,
+
+    volume = function(value)
+        local percent = tonumber(value)
+        if not percent or percent < 0 or percent > 100 then
+            sendChatMessage("Use a volume from 0 to 100, like: carl volume 12")
+            return
+        end
+
+        percent = math.round(percent)
+        task.spawn(controlLocalMusic, "volume", percent)
+    end,
+
+    sleep = function()
+        startSleep()
+        local sleepLines = {
+            "zzz... going to sleep, don't wake me up lol",
+            "ok im sleepy brb 💤",
+            "night guys im gonna sleep",
+            "i'm tired... zzz",
+        }
+        sendChatMessage(pickRandom(sleepLines))
+        task.spawn(controlLocalMusic, "play", "sleep")
+    end,
+
+    wake = function()
+        stopSleep()
+        local wakeLines = {
+            "im up!! what did i miss",
+            "ok ok i'm awake relax",
+            "yawns... ok fine i'm up",
+            "back! i was just resting lol",
+        }
+        sendChatMessage(pickRandom(wakeLines))
+        task.spawn(controlLocalMusic, "stop")
+    end,
+
+    dance = function()
+        playEmote("dance")
+    end,
+
+    dance2 = function()
+        playEmote("dance2")
+    end,
+
+    dance3 = function()
+        playEmote("dance3")
+    end,
+
+    dance4 = function()
+        playEmote("dance4")
+    end,
+
+    dance5 = function()
+        playEmote("dance5")
+    end,
+
+    dance6 = function()
+        playEmote("dance6")
+    end,
+
+    dance7 = function()
+        playEmote("dance7")
+    end,
+
+    dance8 = function()
+        playEmote("dance8")
+    end,
+
+    dance9 = function()
+        playEmote("dance9")
+    end,
+
+    wave = function()
+        playEmote("wave")
+    end,
+
+    point = function()
+        playEmote("point")
+    end,
+
+    cheer = function()
+        playEmote("cheer")
+    end,
+
+    laugh = function()
+        playEmote("laugh")
+    end,
+
+    undance = function()
+        stopDance()
+    end,
+
+    hi = function(_target, _botName, senderPlayer)
+        local name = senderPlayer and senderPlayer.DisplayName or "there"
+        -- Tiny hesitation then pick a random casual greeting so Carl doesn't sound scripted.
+        task.wait(idleRandom:NextNumber(0.3, 1.1))
+        local phrase = pickRandom(GREET_PHRASES):gsub("{name}", name)
+        sendChatMessage(phrase)
+    end,
+
+    admin = function(target, _botName, senderPlayer)
+        if not senderPlayer or senderPlayer.UserId ~= TARGET_USER_ID then
+            warn("Only the owner can add admins.")
+            return
+        end
+
+        local targetPlayer = findPlayer(target)
+        if not targetPlayer then
+            warn("Player not found:", target)
+            return
+        end
+
+        adminUserIds[targetPlayer.UserId] = true
+        sendChatMessage(targetPlayer.DisplayName .. " can now control Carl.")
+        print("Added:", targetPlayer.Name, targetPlayer.UserId)
+    end,
+
+    unadmin = function(target, _botName, senderPlayer)
+        if not senderPlayer or senderPlayer.UserId ~= TARGET_USER_ID then
+            warn("Only the owner can remove admins.")
+            return
+        end
+
+        local targetPlayer = findPlayer(target)
+        if not targetPlayer then
+            warn("Player not found:", target)
+            return
+        end
+
+        if targetPlayer.UserId == TARGET_USER_ID then
+            warn("The owner cannot be unadmined.")
+            return
+        end
+
+        adminUserIds[targetPlayer.UserId] = nil
+        sendChatMessage(targetPlayer.DisplayName .. " can no longer control Carl.")
+        print("Removed:", targetPlayer.Name, targetPlayer.UserId)
+    end,
+
+    come = function(_target, _botName, senderPlayer)
+        local botPlayer = Players.LocalPlayer
+        if not senderPlayer or senderPlayer == botPlayer then
+            return
+        end
+
+        local character = botPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        local targetCharacter = senderPlayer.Character
+        local targetRoot = targetCharacter and targetCharacter:FindFirstChild("HumanoidRootPart")
+        if not humanoid or humanoid.Health <= 0 or not root or not targetRoot then
+            warn("come: Both players must have loaded characters.")
+            return
+        end
+
+        stopSleep()
+        stopFollow(true)
+        humanoid.Sit = false
+
+        -- Tiny hesitation before teleporting — like Carl actually turned to walk over.
+        task.wait(idleRandom:NextNumber(0.15, 0.55))
+
+        -- Positive local Z is behind the sender. Preserve Carl's rig pivot offset.
+        -- Add a small random lateral jitter so Carl doesn't land in the exact same spot.
+        local sideJitter = idleRandom:NextNumber(-1.2, 1.2)
+        local destination = targetRoot.CFrame * CFrame.new(sideJitter, 0, 4)
+        local pivotOffset = root.CFrame:ToObjectSpace(character:GetPivot())
+        character:PivotTo(destination * pivotOffset)
+        humanoid:MoveTo(root.Position)
+    end,
+
+    unfollow = function()
+        stopFollow(true)
+    end,
+
+    loopfollow = function(target)
+        if not target or target == "" then
+            print("No target")
+            return
+        end
+        startFollow(target, true)
+    end,
+
+    unloopfollow = function()
+        stopFollow(true)
+    end,
+
+    test = function(target)
+        print("Test command:", target)
+    end,
+
+    leave = function()
+        -- Casual random goodbye so it doesn't sound copy-pasted every time.
+        sendChatMessage(pickRandom(LEAVE_PHRASES))
+        task.wait(idleRandom:NextNumber(1.5, 3.0))
+        Players.LocalPlayer:Kick("Carl left the server. Goodbye!")
+    end,
+
+    load = function()
+        task.spawn(function()
+            loadstring(game:HttpGet(
+                "https://raw.githubusercontent.com/Keraunius/213sadd23/refs/heads/main/kxadm.lua"
+            ))()
+
+            repeat
+                task.wait()
+                KX = getgenv().KX
+            until KX and KX.rd()
+
+            warn(KX.terminallogs())
+            KX.onterminallog(function(text)
+                warn(text)
+            end)
+            print("kx: Loaded and ready.")
+        end)
+    end,
+
+    execute = function(target)
+        if not target or target == "" then
+            warn("execute: No target specified.")
+            return
+        end
+
+        local targetPlayer = findPlayer(target)
+        if not targetPlayer then
+            warn("execute: Player not found:", target)
+            return
+        end
+
+        if targetPlayer == Players.LocalPlayer then
+            warn("execute: Cannot execute yourself.")
+            return
+        end
+
+        -- Stop any running execute first (increment generation so old thread exits cleanly).
+        executeRunning = false
+        executeGeneration += 1
+        local myGen = executeGeneration
+        -- Disconnect stale connections immediately so old PostSimulation stops firing.
+        if executeRefConnection then executeRefConnection:Disconnect(); executeRefConnection = nil end
+        if executeSimConnection then executeSimConnection:Disconnect(); executeSimConnection = nil end
+        if activeExecuteThread then
+            task.cancel(activeExecuteThread)
+            activeExecuteThread = nil
+        end
+        -- Restore PhysicsRepRootRef if a previous execute left it set.
+        if executeOverlapRef then
+            local info = executeOverlapRef
+            executeOverlapRef = nil
+            if info.applied then
+                pcall(sethiddenproperty, info.root, "PhysicsRepRootRef", info.originalRoot)
+            end
+            pcall(function() info.root:SetAttribute("myaaww", info.originalAttribute) end)
+        end
+        -- Disarm guard hook from previous execute.
+        if exeGuardHook then
+            exeGuardHook.active = false
+            exeGuardHook.root = nil
+        end
+        -- Re-enable collisions/humanoid from any previous execute.
+        do
+            local prevChar = Players.LocalPlayer.Character
+            if prevChar then
+                for _, part in ipairs(prevChar:GetDescendants()) do
+                    if part:IsA("BasePart") then part.CanCollide = true end
+                end
+                local h = prevChar:FindFirstChildOfClass("Humanoid")
+                if h then
+                    h.PlatformStand = false
+                    h.AutoRotate = true
+                    pcall(function() h:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+                end
+            end
+        end
+
+        local USE_PHYSICS_REP_REF = true
+        local REFERENCE_TARGET_PART = "Head"
+
+        local Event = ReplicatedStorage:WaitForChild("meleeEvent")
+        executeRunning = true
+
+        activeExecuteThread = task.spawn(function()
+            -- Guard: if generation changed before we even start, another execute won.
+            if executeGeneration ~= myGen then return end
+
+            if exeDesyncEnabled then
+                print("execute: Activating desync...")
+                exeActivateDesync()
+                print("execute: Waiting 8 seconds before loop...")
+                task.wait(8)
+                if not executeRunning or executeGeneration ~= myGen then return end
+            end
+            print("execute: Starting on:", targetPlayer.Name)
+
+            local exeOriginalCollisions = {}
+            local exeTrackedCharacter, exeTrackedRoot = nil, nil
+            local exeTrackedHumanoid = nil
+            local exeOrigAutoRotate, exeOrigPlatformStand = nil, nil
+
+            local function exeClearRef()
+                local info = executeOverlapRef
+                executeOverlapRef = nil
+                if not info then return end
+                if info.applied then
+                    pcall(sethiddenproperty, info.root, "PhysicsRepRootRef", info.originalRoot)
+                end
+                pcall(function() info.root:SetAttribute("myaaww", info.originalAttribute) end)
+            end
+
+            local function exeRestoreCharacter()
+                -- Disarm guard hook first so our restore writes go through cleanly.
+                if exeGuardHook then
+                    exeGuardHook.active = false
+                    exeGuardHook.root = nil
+                end
+                exeClearRef()
+                for part, collide in pairs(exeOriginalCollisions) do
+                    pcall(function() part.CanCollide = collide end)
+                end
+                table.clear(exeOriginalCollisions)
+                if exeTrackedHumanoid then
+                    pcall(function()
+                        exeTrackedHumanoid.AutoRotate = exeOrigAutoRotate
+                        exeTrackedHumanoid.PlatformStand = exeOrigPlatformStand
+                        if not exeOrigPlatformStand and exeTrackedHumanoid.Health > 0 then
+                            exeTrackedHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+                        end
+                    end)
+                end
+                exeTrackedCharacter, exeTrackedRoot = nil, nil
+                exeTrackedHumanoid, exeOrigAutoRotate, exeOrigPlatformStand = nil, nil, nil
+            end
+
+            local function exeBindRef(root, targetRef)
+                if not USE_PHYSICS_REP_REF then return true end
+                if executeOverlapRef
+                    and executeOverlapRef.root == root
+                    and executeOverlapRef.target == targetRef then
+                    return executeOverlapRef.usable
+                end
+                exeClearRef()
+                if type(sethiddenproperty) ~= "function" then
+                    warn("execute: sethiddenproperty missing, overlap ref disabled.")
+                    return false
+                end
+                local info = { root = root, target = targetRef, applied = false, usable = false }
+                executeOverlapRef = info
+                local ok, err = pcall(function()
+                    info.originalAttribute = root:GetAttribute("myaaww")
+                    if type(gethiddenproperty) == "function" then
+                        local rok, prev = pcall(gethiddenproperty, root, "PhysicsRepRootRef")
+                        if rok then info.originalRoot = prev end
+                    end
+                    if info.originalRoot == nil and InstanceHandle then
+                        info.originalRoot = InstanceHandle.new()
+                    end
+                    root:SetAttribute("myaaww", targetRef)
+                    info.handle = root:GetAttribute("myaaww")
+                    assert(info.handle ~= nil, "No handle from GetAttribute.")
+                    info.usable = true
+                end)
+                if not ok then
+                    warn("execute: bindRef failed:", err)
+                    executeOverlapRef = nil
+                end
+                return ok
+            end
+
+            -- Heartbeat: apply PhysicsRepRootRef every frame while active.
+            executeRefConnection = RunService.Heartbeat:Connect(function()
+                if not executeRunning or not executeOverlapRef or not executeOverlapRef.usable then return end
+                local info = executeOverlapRef
+                info.applied = true
+                local ok, err = pcall(sethiddenproperty, info.root, "PhysicsRepRootRef", info.handle)
+                if not ok then
+                    warn("execute: sethiddenproperty error:", err)
+                end
+            end)
+
+            -- PostSimulation: overlap position + fire melee every tick.
+            local punchCooldown = 0
+            executeSimConnection = RunService.PostSimulation:Connect(function()
+                if not executeRunning then return end
+                if not targetPlayer.Parent then
+                    executeRunning = false
+                    return
+                end
+
+                local character = Players.LocalPlayer.Character
+                local root = character and character:FindFirstChild("HumanoidRootPart")
+                local targetCharacter = targetPlayer.Character
+                local targetRoot = targetCharacter and targetCharacter:FindFirstChild("HumanoidRootPart")
+
+                if not root or not targetRoot then
+                    exeRestoreCharacter()
+                    return
+                end
+
+                local targetReference = targetCharacter:FindFirstChild(REFERENCE_TARGET_PART) or targetRoot
+
+                if character ~= exeTrackedCharacter or root ~= exeTrackedRoot then
+                    exeRestoreCharacter()
+                    exeTrackedCharacter, exeTrackedRoot = character, root
+                end
+
+                local humanoid = character:FindFirstChildOfClass("Humanoid")
+                if humanoid ~= exeTrackedHumanoid then
+                    if exeTrackedHumanoid then
+                        pcall(function()
+                            exeTrackedHumanoid.AutoRotate = exeOrigAutoRotate
+                            exeTrackedHumanoid.PlatformStand = exeOrigPlatformStand
+                        end)
+                    end
+                    exeTrackedHumanoid = humanoid
+                    exeOrigAutoRotate = humanoid and humanoid.AutoRotate
+                    exeOrigPlatformStand = humanoid and humanoid.PlatformStand
+                end
+
+                if humanoid then
+                    humanoid.AutoRotate = false
+                    humanoid.Sit = false
+                    humanoid.PlatformStand = true
+                end
+
+                local replicationRoot = root.AssemblyRootPart or root
+                if not replicationRoot:IsDescendantOf(character) or replicationRoot.Anchored then
+                    exeRestoreCharacter()
+                    return
+                end
+
+                -- Disable collisions so we can overlap the target.
+                for _, part in ipairs(character:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        if exeOriginalCollisions[part] == nil then
+                            exeOriginalCollisions[part] = part.CanCollide
+                        end
+                        part.CanCollide = false
+                    end
+                end
+
+                if not exeBindRef(replicationRoot, targetReference) then
+                    exeRestoreCharacter()
+                    return
+                end
+
+                -- Keep guard hook armed on the current root so engine corrections are blocked.
+                if exeGuardHook then
+                    exeGuardHook.root = root
+                    exeGuardHook.active = true
+                end
+
+                -- Align onto the target. Writes go through exeOverlapWrite so the
+                -- guard hook doesn't block our own PivotTo / velocity assignment.
+                local rootToPivot = root.CFrame:ToObjectSpace(character:GetPivot())
+                exeOverlapWrite(function()
+                    character:PivotTo(targetRoot.CFrame * rootToPivot)
+                    root.AssemblyLinearVelocity = targetRoot.AssemblyLinearVelocity
+                    root.AssemblyAngularVelocity = targetRoot.AssemblyAngularVelocity
+                end)
+
+                -- Fire melee event every ~0.1 s.
+                local now = os.clock()
+                if now >= punchCooldown then
+                    punchCooldown = now + 0.1
+                    pcall(function()
+                        Event:FireServer(
+                            Players:FindFirstChild(targetPlayer.Name),
+                            1,
+                            1
+                        )
+                    end)
+                end
+            end)
+
+            -- Wait until stopped or superseded.
+            while executeRunning and executeGeneration == myGen do
+                task.wait(0.5)
+            end
+
+            -- Only clean up if we are still the active generation (not superseded by a new execute).
+            if executeGeneration == myGen then
+                if executeRefConnection then executeRefConnection:Disconnect(); executeRefConnection = nil end
+                if executeSimConnection then executeSimConnection:Disconnect(); executeSimConnection = nil end
+                if exeDesyncEnabled then exeDeactivateDesync() end
+                exeRestoreCharacter()
+                print("execute: Fully stopped.")
+            end
+        end)
+
+    end,
+
+    unexecute = function()
+        executeRunning = false
+        executeGeneration += 1   -- invalidate active thread so it exits without touching state
+        -- Disconnect connections immediately — don't wait for the thread to do it.
+        if executeRefConnection then executeRefConnection:Disconnect(); executeRefConnection = nil end
+        if executeSimConnection then executeSimConnection:Disconnect(); executeSimConnection = nil end
+        if activeExecuteThread then task.cancel(activeExecuteThread); activeExecuteThread = nil end
+        if exeDesyncEnabled then exeDeactivateDesync() end
+        -- Disarm guard hook.
+        if exeGuardHook then
+            exeGuardHook.active = false
+            exeGuardHook.root = nil
+        end
+        -- Restore PhysicsRepRootRef.
+        if executeOverlapRef then
+            local info = executeOverlapRef
+            executeOverlapRef = nil
+            if info.applied then
+                pcall(sethiddenproperty, info.root, "PhysicsRepRootRef", info.originalRoot)
+            end
+            pcall(function() info.root:SetAttribute("myaaww", info.originalAttribute) end)
+        end
+        -- Re-enable collisions and unfreeze humanoid.
+        local character = Players.LocalPlayer.Character
+        if character then
+            for _, part in ipairs(character:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.CanCollide = true
+                end
+            end
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+            if humanoid then
+                humanoid.PlatformStand = false
+                humanoid.AutoRotate = true
+                pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+            end
+        end
+        print("execute: Stopped by command.")
+    end,
+    -- jukebox <player>
+    -- Carl physically rides on the target's back (PostSimulation PivotTo with
+    -- offset) so both Carl's local position AND the replicated physics match.
+    -- No punching. "unjukebox" stops it.
+    jukebox = function(target)
+        if not target or target == "" then
+            warn("jukebox: Usage: carl jukebox <player name>"); return
+        end
+
+        local targetPlayer = nil
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= Players.LocalPlayer
+                and p.Name:lower():sub(1, #target) == target:lower() then
+                targetPlayer = p; break
+            end
+        end
+        if not targetPlayer then
+            warn("jukebox: Player not found:", target); return
+        end
+
+        -- Stop any running jukebox first.
+        jukeboxRunning = false
+        if activeJukeboxThread then
+            task.cancel(activeJukeboxThread)
+            activeJukeboxThread = nil
+        end
+
+        jukeboxRunning = true
+        print("jukebox: Latching onto:", targetPlayer.Name)
+
+        activeJukeboxThread = task.spawn(function()
+            -- Offset in target's local space: centred (X=0), chest height (Y=2), behind (Z=2.5).
+            local JUKEBOX_OFFSET = CFrame.new(0, 2, 2.5)
+
+            local jbRefConn = nil
+            local jbSimConn = nil
+            local jbOverlapRef = nil
+            local jbCollisions = {}
+            local jbHumanoid = nil
+            local jbOrigAutoRotate, jbOrigPlatformStand = nil, nil
+            local jbTrackedCharacter, jbTrackedRoot = nil, nil
+
+            local function jbClearRef()
+                local info = jbOverlapRef
+                jbOverlapRef = nil
+                if not info then return end
+                if info.applied then
+                    pcall(sethiddenproperty, info.root, "PhysicsRepRootRef", info.originalRoot)
+                end
+            end
+
+            local function jbRestore()
+                if exeGuardHook then exeGuardHook.active = false; exeGuardHook.root = nil end
+                jbClearRef()
+                for part, collide in pairs(jbCollisions) do
+                    pcall(function() part.CanCollide = collide end)
+                end
+                table.clear(jbCollisions)
+                if jbHumanoid then
+                    pcall(function()
+                        jbHumanoid.AutoRotate = jbOrigAutoRotate
+                        jbHumanoid.PlatformStand = jbOrigPlatformStand
+                        if not jbOrigPlatformStand and jbHumanoid.Health > 0 then
+                            jbHumanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+                        end
+                    end)
+                end
+                jbTrackedCharacter, jbTrackedRoot = nil, nil
+                jbHumanoid, jbOrigAutoRotate, jbOrigPlatformStand = nil, nil, nil
+            end
+
+            local function jbBindRef(root, targetRef)
+                if jbOverlapRef
+                    and jbOverlapRef.root == root
+                    and jbOverlapRef.target == targetRef then
+                    return jbOverlapRef.usable
+                end
+                jbClearRef()
+                if type(sethiddenproperty) ~= "function" then return false end
+                local info = { root = root, target = targetRef, applied = false, usable = false }
+                jbOverlapRef = info
+                local ok = pcall(function()
+                    if type(gethiddenproperty) == "function" then
+                        local rok, prev = pcall(gethiddenproperty, root, "PhysicsRepRootRef")
+                        if rok then info.originalRoot = prev end
+                    end
+                    root:SetAttribute("myaaww", targetRef)
+                    info.handle = root:GetAttribute("myaaww")
+                    assert(info.handle ~= nil, "No handle.")
+                    info.usable = true
+                end)
+                if not ok then jbOverlapRef = nil end
+                return ok
+            end
+
+            -- Heartbeat: apply PhysicsRepRootRef every frame so server ghost tracks target.
+            jbRefConn = RunService.Heartbeat:Connect(function()
+                if not jukeboxRunning or not jbOverlapRef or not jbOverlapRef.usable then return end
+                local info = jbOverlapRef
+                info.applied = true
+                pcall(sethiddenproperty, info.root, "PhysicsRepRootRef", info.handle)
+            end)
+
+            -- PostSimulation: physically move Carl to the back-offset every frame.
+            jbSimConn = RunService.PostSimulation:Connect(function()
+                if not jukeboxRunning then return end
+                if not targetPlayer.Parent then return end
+
+                local character  = Players.LocalPlayer.Character
+                local root       = character and character:FindFirstChild("HumanoidRootPart")
+                local targetChar = targetPlayer.Character
+                local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+
+                if not root or not targetRoot then
+                    jbRestore(); return
+                end
+
+                -- Use target's HumanoidRootPart as the PhysicsRepRootRef reference.
+                local targetReference = targetRoot
+
+                if character ~= jbTrackedCharacter or root ~= jbTrackedRoot then
+                    jbRestore()
+                    jbTrackedCharacter, jbTrackedRoot = character, root
+                end
+
+                local humanoid = character:FindFirstChildOfClass("Humanoid")
+                if humanoid ~= jbHumanoid then
+                    if jbHumanoid then
+                        pcall(function()
+                            jbHumanoid.AutoRotate = jbOrigAutoRotate
+                            jbHumanoid.PlatformStand = jbOrigPlatformStand
+                        end)
+                    end
+                    jbHumanoid = humanoid
+                    jbOrigAutoRotate = humanoid and humanoid.AutoRotate
+                    jbOrigPlatformStand = humanoid and humanoid.PlatformStand
+                end
+
+                if humanoid then
+                    humanoid.AutoRotate = false
+                    humanoid.Sit = false
+                    humanoid.PlatformStand = true
+                end
+
+                local replicationRoot = root.AssemblyRootPart or root
+                if not replicationRoot:IsDescendantOf(character) or replicationRoot.Anchored then
+                    jbRestore(); return
+                end
+
+                -- Disable collisions so Carl can clip into the offset position.
+                for _, part in ipairs(character:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        if jbCollisions[part] == nil then
+                            jbCollisions[part] = part.CanCollide
+                        end
+                        part.CanCollide = false
+                    end
+                end
+
+                -- Point PhysicsRepRootRef at target's root (tracks them on the server).
+                if not jbBindRef(replicationRoot, targetReference) then
+                    jbRestore(); return
+                end
+
+                if exeGuardHook then
+                    exeGuardHook.root = root
+                    exeGuardHook.active = true
+                end
+
+                -- Move Carl physically to the back-offset so his position matches the ref.
+                local rootToPivot = root.CFrame:ToObjectSpace(character:GetPivot())
+                exeOverlapWrite(function()
+                    character:PivotTo(targetRoot.CFrame * JUKEBOX_OFFSET * rootToPivot)
+                    root.AssemblyLinearVelocity  = targetRoot.AssemblyLinearVelocity
+                    root.AssemblyAngularVelocity = targetRoot.AssemblyAngularVelocity
+                end)
+            end)
+
+            -- Wait until stopped.
+            while jukeboxRunning do
+                task.wait(0.5)
+            end
+
+            -- Cleanup.
+            if jbRefConn then jbRefConn:Disconnect() end
+            if jbSimConn  then jbSimConn:Disconnect()  end
+            jbRestore()
+            print("jukebox: Detached.")
+        end)
+    end,
+
+    unjukebox = function()
+        jukeboxRunning = false
+        if activeJukeboxThread then
+            task.cancel(activeJukeboxThread)
+            activeJukeboxThread = nil
+        end
+        print("jukebox: Stopped.")
+    end,
+
+    desync = function(arg)
+        if arg == "on" then
+            exeDesyncEnabled = true
+            print("execute: Desync enabled.")
+        elseif arg == "off" then
+            exeDesyncEnabled = false
+            if exeDesyncActive then exeDeactivateDesync() end
+            print("execute: Desync disabled.")
+        else
+            print("execute: Desync is " .. (exeDesyncEnabled and "ON" or "OFF") .. ". Use: carl desync on / carl desync off")
+        end
+    end,
+}
+
+local function handleMessage(text, senderPlayer)
+    print("cmd: Raw message:", text)
+
+    local bareCommand = string.lower(text):match("^%s*(%S+)%s*$")
+    if bareCommand == "burpon" or bareCommand == "burpoff" then
+        text = "carl: " .. bareCommand
+    end
+
+    local botName, commandName, target = text:match("^%s*(%S+)%s+(%S+)%s*(.-)%s*$")
+    if not botName or not commandName then
+        print("cmd: Couldn't parse message")
+        return
+    end
+
+    botName = string.lower(botName)
+    commandName = string.lower(commandName)
+
+    -- "carls" = broadcast to all bots (everyone responds)
+    -- anything else must match this instance's BOT_IDENTITY exactly
+    if botName ~= "carls" and botName ~= string.lower(BOT_IDENTITY) then
+        print("cmd: Not my prefix (I am " .. BOT_IDENTITY .. "):", botName)
+        return
+    end
+
+    -- Any message addressed to Carl pauses idle wandering immediately.
+    lastCarlInteractionAt = os.clock()
+    if not activeFollowConnection then
+        local character = Players.LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if humanoid and root then
+            humanoid:MoveTo(root.Position)
+        end
+    end
+
+    local command = Commands[commandName]
+
+    -- Everyone can talk to Carl through "ask"; only admins can run bot commands.
+    if commandName ~= "ask"
+        and (not senderPlayer or not adminUserIds[senderPlayer.UserId]) then
+        return
+    end
+
+    if command then
+        print("cmd: MATCH - executing", commandName, target)
+        local success, err = pcall(command, target, botName, senderPlayer)
+        if not success then
+            warn("cmd: ERROR:", err)
+        end
+        return
+    end
+
+    -- KX generic dispatcher
+    -- Unknown Carl-native command → try to call requireKX().<commandName>(args...)
+    -- Split the target string by spaces: each space-separated word is an argument.
+    local ok, kx = pcall(requireKX)
+    if not ok or not kx then
+        print("cmd: Unknown command and KX not loaded:", commandName)
+        return
+    end
+    local fn = kx[commandName]
+    if type(fn) ~= "function" then
+        print("cmd: Unknown command (not in Carl or KX):", commandName)
+        return
+    end
+
+    -- Build args: each space-separated token becomes a separate argument.
+    local args = {}
+    if target and target ~= "" then
+        for token in target:gmatch("%S+") do
+            table.insert(args, token)
+        end
+    end
+
+    print("cmd: KX dispatch:", commandName, table.unpack(args))
+    local success, err = pcall(fn, table.unpack(args))
+    if not success then
+        warn("cmd: KX ERROR:", err)
+    end
+end
+
+local function onTextChatMessage(message)
+    local textSource = message.TextSource
+    if not textSource then return end
+
+    -- Never process messages sent by the bot itself
+    if textSource.UserId == Players.LocalPlayer.UserId then return end
+
+    local senderPlayer = Players:GetPlayerByUserId(textSource.UserId)
+    if not senderPlayer then return end
+
+    handleMessage(message.Text, senderPlayer)
+end
+
+local textChannels = TextChatService:WaitForChild("TextChannels")
+local generalChannel = textChannels:WaitForChild("RBXGeneral")
+local chatConnection = generalChannel.MessageReceived:Connect(onTextChatMessage)
+
+-- Wire up the shutdown function so re-executing this script cleans up first.
+_G.__CarlScript.shutdown = function()
+    -- Stop chat listener.
+    if chatConnection then pcall(function() chatConnection:Disconnect() end) end
+    -- Stop execute loop.
+    executeRunning = false
+    executeGeneration += 1
+    if executeRefConnection then pcall(function() executeRefConnection:Disconnect() end) end
+    if executeSimConnection then pcall(function() executeSimConnection:Disconnect() end) end
+    if activeExecuteThread then pcall(function() task.cancel(activeExecuteThread) end) end
+    -- Stop jukebox loop.
+    jukeboxRunning = false
+    if activeJukeboxThread then pcall(function() task.cancel(activeJukeboxThread) end) end
+    -- Stop follow.
+    pcall(stopFollow, true)
+    -- Deactivate desync.
+    if exeDesyncActive then pcall(exeDeactivateDesync) end
+    -- Disarm guard hook.
+    if exeGuardHook then exeGuardHook.active = false; exeGuardHook.root = nil end
+    print("carl: Previous instance shut down.")
+end
+
+task.spawn(function()
+    while task.wait(idleRandom:NextNumber(
+        IDLE_WANDER_MIN_WAIT,
+        IDLE_WANDER_MAX_WAIT
+    )) do
+        if not IDLE_WANDER_ENABLED
+            or os.clock() - lastCarlInteractionAt < IDLE_WANDER_DELAY
+            or activeFollowConnection
+            or isSleeping
+            or (activeDanceTrack and activeDanceTrack.IsPlaying) then
+            continue
+        end
+
+        local character = Players.LocalPlayer.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+
+        if not humanoid
+            or not root
+            or humanoid.Health <= 0
+            or humanoid.Sit
+            or humanoid.PlatformStand
+            or humanoid.MoveDirection.Magnitude > 0.05 then
+            continue
+        end
+
+        local now = os.clock()
+
+        -- Occasional idle pause (look-around)
+        -- Instead of always moving, sometimes Carl just stands still for a moment
+        -- as if glancing around — very human-like micro-behaviour.
+        if now - lastIdlePauseAt > IDLE_PAUSE_COOLDOWN
+            and idleRandom:NextNumber() < 0.18 then
+            lastIdlePauseAt = now
+            humanoid:MoveTo(root.Position)   -- stop in place
+            print("idle: Looking around (pause)")
+            -- The outer loop's wait handles the resume automatically.
+            continue
+        end
+
+        -- Occasional double-step: take a tiny step, pause briefly, then another
+        -- Real people rarely walk in one perfectly smooth motion; they shuffle.
+        local doDoubleStep = idleRandom:NextNumber() < 0.22
+
+        local function tryStep(smallBias)
+            local angle = idleRandom:NextNumber(0, math.pi * 2)
+            local minStep = smallBias and IDLE_WANDER_MIN_STEP * 0.4 or IDLE_WANDER_MIN_STEP
+            local maxStep = smallBias and IDLE_WANDER_MAX_STEP * 0.55 or IDLE_WANDER_MAX_STEP
+            local distance = idleRandom:NextNumber(minStep, maxStep)
+            local offset = Vector3.new(math.cos(angle) * distance, 0, math.sin(angle) * distance)
+            local rayOrigin = root.Position + offset + Vector3.new(0, 5, 0)
+
+            local raycastParams = RaycastParams.new()
+            raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+            raycastParams.FilterDescendantsInstances = { character }
+
+            local ground = workspace:Raycast(rayOrigin, Vector3.new(0, -15, 0), raycastParams)
+            if ground and ground.Normal.Y >= 0.7 then
+                humanoid:MoveTo(ground.Position)
+                return true
+            end
+            return false
+        end
+
+        -- Avoid cliffs and very steep surfaces.
+        local stepped = tryStep(doDoubleStep)
+        if stepped then
+            if idleRandom:NextNumber() < IDLE_JUMP_CHANCE then
+                task.wait(idleRandom:NextNumber(0.05, 0.3))  -- slight pre-jump hesitation
+                humanoid.Jump = true
+                humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+                print("idle: Jumping")
+            else
+                print("idle: Taking a small step")
+            end
+
+            -- Double-step: after the first short step, pause then shuffle again.
+            if doDoubleStep then
+                task.wait(idleRandom:NextNumber(0.4, 1.1))
+                -- Re-read character state; it may have changed during the wait.
+                local c2 = Players.LocalPlayer.Character
+                local h2 = c2 and c2:FindFirstChildOfClass("Humanoid")
+                local r2 = c2 and c2:FindFirstChild("HumanoidRootPart")
+                if h2 and r2 and h2.Health > 0 and not h2.Sit and not h2.PlatformStand then
+                    tryStep(false)
+                    print("idle: Double-step shuffle")
+                end
+            end
+        end
+    end
+end)
+
+print("cmd: Carl chat listener loaded", chatConnection.Connected)
