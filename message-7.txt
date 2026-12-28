@@ -17,11 +17,11 @@ local HttpService = game:GetService("HttpService")
 
 
 -- Config defaults — no personal info here, everything loads from carl_config.json
-local TARGET_USER_ID   = 0
-local TARGET_USER_NAME = ""
+local TARGET_USER_ID   = 12262399850
+local TARGET_USER_NAME = "Vulnbros"
 local OWNER_LIST       = {}
-local AI_BACKEND_URL   = ""
-local AI_BOT_TOKEN     = ""
+local AI_BACKEND_URL   = "https://carl-ai-backend.onrender.com/"
+local AI_BOT_TOKEN     = "carl-secret-9f3a2b7c"
 local BOT_IDENTITY     = "bot1"
 local BRIDGE_PORT      = 8765
 local AI_COOLDOWN_SECONDS = 10
